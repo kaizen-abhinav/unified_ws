@@ -6,23 +6,13 @@ def generate_launch_description():
     return LaunchDescription([
         Node(
             package='lka_perception',
-            executable='lane_perception_node',
-            name='lane_perception_node',
+            executable='unified_perception_node',
+            name='unified_perception_node',
             output='screen',
             parameters=[
                 {'ema_alpha': 0.45},
                 {'half_lane_width_m': 1.75},
                 {'corridor_half_width_m': 1.00},
-            ],
-        ),
-        Node(
-            package='lka_perception',
-            executable='rtdetr_detector_node',
-            name='rtdetr_detector_node',
-            output='screen',
-            parameters=[
-                {'model_id': 'PekingU/rtdetr_r18vd'},
-                {'base_thresh': 0.52},
             ],
         ),
         Node(
@@ -48,6 +38,7 @@ def generate_launch_description():
                 {'max_range_m': 35.0},
             ],
         ),
+        Node(package='lka_control', executable='junction_navigator', name='junction_navigator', output='screen'),
         Node(
             package='lka_control',
             executable='lane_change_manager',
