@@ -1,4 +1,3 @@
-import os
 import numpy as np
 import torch
 import torch.nn as nn
@@ -48,8 +47,14 @@ class FPNVehicleHead(nn.Module):
 
     def forward(self, c3: torch.Tensor, c4: torch.Tensor, c5: torch.Tensor):
         p5 = self.lat5(c5)
-        p4 = self.smooth4(self.lat4(c4) + F.interpolate(p5, size=c4.shape[-2:], mode='bilinear', align_corners=False))
-        p3 = self.smooth3(self.lat3(c3) + F.interpolate(p4, size=c3.shape[-2:], mode='bilinear', align_corners=False))
+        p4 = self.smooth4(
+            self.lat4(c4)
+            + F.interpolate(p5, size=c4.shape[-2:], mode="bilinear", align_corners=False)
+        )
+        p3 = self.smooth3(
+            self.lat3(c3)
+            + F.interpolate(p4, size=c3.shape[-2:], mode="bilinear", align_corners=False)
+        )
 
         hm = self.hm_head(p3)
         wh = F.relu(self.wh_head(p3))
@@ -58,9 +63,16 @@ class FPNVehicleHead(nn.Module):
 
 
 class MultiTaskResNet34(nn.Module):
-    """Unified multi-task perception model: shared ResNet-34 backbone + UFLDv2 lanes + FPN vehicles."""
+    """Unified multi-task model: shared ResNet-34 backbone + UFLDv2 lanes + FPN vehicles."""
 
-    def __init__(self, griding_num: int = 100, num_rows: int = 56, num_lanes: int = 4, input_h: int = 288, input_w: int = 800):
+    def __init__(
+        self,
+        griding_num: int = 100,
+        num_rows: int = 56,
+        num_lanes: int = 4,
+        input_h: int = 288,
+        input_w: int = 800,
+    ):
         super().__init__()
         self.griding_num = griding_num
         self.num_rows = num_rows
@@ -70,7 +82,7 @@ class MultiTaskResNet34(nn.Module):
         self.cls_dim = (griding_num + 1, num_rows, num_lanes)
         total_dim = int(np.prod(self.cls_dim))
 
-        # Keep attribute names 'model', 'pool', 'cls' identical to UFLDResNet34 for direct weight compatibility
+        # Keep 'model', 'pool', 'cls' names identical to UFLDResNet34 for weight compatibility
         self.model = ResNet34Backbone(pretrained=False)
         self.pool = nn.Conv2d(512, 8, kernel_size=1)
 
@@ -95,21 +107,28 @@ class MultiTaskResNet34(nn.Module):
 
     def load_carlane_backbone_and_lanes(self, ckpt_path: str, device: torch.device):
         raw = torch.load(ckpt_path, map_location=device)
-        state = raw.get('model', raw.get('state_dict', raw))
+        state = raw.get("model", raw.get("state_dict", raw))
         cleaned = {}
         for k, v in state.items():
-            key = k[7:] if k.startswith('module.') else k
-            if not key.startswith('aux_header'):
+            key = k[7:] if k.startswith("module.") else k
+            if not key.startswith("aux_header"):
                 cleaned[key] = v
         return self.load_state_dict(cleaned, strict=False)
 
     def load_multitask_weights(self, ckpt_path: str, device: torch.device):
         raw = torch.load(ckpt_path, map_location=device)
-        state = raw.get('model', raw.get('state_dict', raw))
+        state = raw.get("model", raw.get("state_dict", raw))
         return self.load_state_dict(state, strict=False)
 
     @torch.no_grad()
-    def decode_detections(self, det_outputs, score_thresh: float = 0.45, top_k: int = 12, orig_w: int = 1280, orig_h: int = 720):
+    def decode_detections(
+        self,
+        det_outputs,
+        score_thresh: float = 0.45,
+        top_k: int = 12,
+        orig_w: int = 1280,
+        orig_h: int = 720,
+    ):
         hm_logits, wh, reg = det_outputs
         hm = torch.sigmoid(hm_logits)
         pad = 1

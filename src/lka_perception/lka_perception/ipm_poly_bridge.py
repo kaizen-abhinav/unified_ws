@@ -3,7 +3,7 @@ import numpy as np
 
 
 class IpmPolynomialBridge:
-    """Projects near-field lane pixels (4.5-18 m) onto base_link with lane-change handover support."""
+    """Projects near-field lane pixels (4.5-18 m) onto base_link with lane-change handover."""
 
     def __init__(
         self,
@@ -89,7 +89,7 @@ class IpmPolynomialBridge:
     def _fit_single_boundary(self, xy: np.ndarray, allow_quad: bool = True) -> np.ndarray:
         xs = xy[:, 0]
         ys = xy[:, 1]
-        weights = 1.0 / np.maximum(16.0, xs ** 2)
+        weights = 1.0 / np.maximum(16.0, xs**2)
         span = float(np.max(xs) - np.min(xs))
         if allow_quad and len(xs) >= 10 and span >= 9.0:
             c2, c1, c0 = np.polyfit(xs, ys, 2, w=weights)
@@ -100,9 +100,11 @@ class IpmPolynomialBridge:
 
     @staticmethod
     def _eval(coeffs: np.ndarray, x: float) -> float:
-        return float(coeffs[0] + coeffs[1] * x + coeffs[2] * (x ** 2))
+        return float(coeffs[0] + coeffs[1] * x + coeffs[2] * (x**2))
 
-    def detect_adjacent_lanes(self, far_left_uv: np.ndarray, far_right_uv: np.ndarray, center_coeffs):
+    def detect_adjacent_lanes(
+        self, far_left_uv: np.ndarray, far_right_uv: np.ndarray, center_coeffs
+    ):
         """Checks UFLDv2 outer channels (0 and 3) to see if valid left/right driving lanes exist."""
         y_center_10 = self._eval(center_coeffs, 10.0) if center_coeffs is not None else 0.0
 
@@ -111,7 +113,7 @@ class IpmPolynomialBridge:
         fl_xy = self.pixels_to_base_link(far_left_uv, max_lat_m=7.5)
         if len(fl_xy) >= 4:
             fl_c = self._fit_single_boundary(fl_xy, allow_quad=False)
-            # Far-left marking is ~1.5 lane widths (+5.25m) from ego center; adjacent lane center is +3.5m
+            # Far-left marking is ~1.5 lane widths (+5.25m) from ego; adjacent center is +3.5m
             sep = self._eval(fl_c, 10.0) - y_center_10
             if 3.8 <= sep <= 6.6:
                 left_valid = 1.0
@@ -129,7 +131,9 @@ class IpmPolynomialBridge:
 
         return left_valid, left_offset, right_valid, right_offset
 
-    def fit_centerline(self, left_uv: np.ndarray, right_uv: np.ndarray, lane_changing: bool = False):
+    def fit_centerline(
+        self, left_uv: np.ndarray, right_uv: np.ndarray, lane_changing: bool = False
+    ):
         left_xy = self.pixels_to_base_link(left_uv)
         right_xy = self.pixels_to_base_link(right_uv)
 
@@ -154,7 +158,11 @@ class IpmPolynomialBridge:
                 self.prev_left_y8 = self._eval(l_coeffs, 8.0)
                 self.prev_right_y8 = self._eval(r_coeffs, 8.0)
             else:
-                ref_y = self._eval(self.smoothed_coeffs, 8.0) if self.smoothed_coeffs is not None else 0.0
+                ref_y = (
+                    self._eval(self.smoothed_coeffs, 8.0)
+                    if self.smoothed_coeffs is not None
+                    else 0.0
+                )
                 left_c = np.array([l_coeffs[0] - self.half_lane_width, l_coeffs[1], l_coeffs[2]])
                 right_c = np.array([r_coeffs[0] + self.half_lane_width, r_coeffs[1], r_coeffs[2]])
                 if abs(self._eval(left_c, 8.0) - ref_y) <= abs(self._eval(right_c, 8.0) - ref_y):
@@ -164,10 +172,14 @@ class IpmPolynomialBridge:
                     raw_coeffs = right_c
                     self.prev_right_y8 = self._eval(r_coeffs, 8.0)
         elif l_coeffs is not None:
-            raw_coeffs = np.array([l_coeffs[0] - self.half_lane_width, l_coeffs[1], 0.0], dtype=np.float64)
+            raw_coeffs = np.array(
+                [l_coeffs[0] - self.half_lane_width, l_coeffs[1], 0.0], dtype=np.float64
+            )
             self.prev_left_y8 = self._eval(l_coeffs, 8.0)
         elif r_coeffs is not None:
-            raw_coeffs = np.array([r_coeffs[0] + self.half_lane_width, r_coeffs[1], 0.0], dtype=np.float64)
+            raw_coeffs = np.array(
+                [r_coeffs[0] + self.half_lane_width, r_coeffs[1], 0.0], dtype=np.float64
+            )
             self.prev_right_y8 = self._eval(r_coeffs, 8.0)
         else:
             self.missed_frames += 1
@@ -184,10 +196,12 @@ class IpmPolynomialBridge:
 
         return True, self.smoothed_coeffs
 
-    def compute_stanley_errors(self, coeffs: np.ndarray, lat_offset: float = 0.0, heading_offset: float = 0.0):
+    def compute_stanley_errors(
+        self, coeffs: np.ndarray, lat_offset: float = 0.0, heading_offset: float = 0.0
+    ):
         c0, c1, c2 = coeffs
         x_fa = 0.5 * self.wheelbase
-        e_fa = float((c0 + lat_offset) + c1 * x_fa + c2 * (x_fa ** 2))
+        e_fa = float((c0 + lat_offset) + c1 * x_fa + c2 * (x_fa**2))
         psi_e = float(math.atan(c1 + 2.0 * c2 * x_fa) + heading_offset)
         kappa = float(2.0 * c2)
         return e_fa, psi_e, kappa

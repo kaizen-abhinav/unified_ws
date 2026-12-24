@@ -32,16 +32,18 @@ def trimf(x: float, a: float, b: float, c: float) -> float:
 
 class RadarAebNode(Node):
     def __init__(self):
-        super().__init__('radar_aeb_node')
-        self.declare_parameter('radar_x_offset', 2.2)
-        self.declare_parameter('radar_z_offset', 0.8)
-        self.declare_parameter('corridor_half_width_m', 1.10)
-        self.declare_parameter('max_range_m', 38.0)
+        super().__init__("radar_aeb_node")
+        self.declare_parameter("radar_x_offset", 2.2)
+        self.declare_parameter("radar_z_offset", 0.8)
+        self.declare_parameter("corridor_half_width_m", 1.10)
+        self.declare_parameter("max_range_m", 38.0)
 
-        self.radar_x = self.get_parameter('radar_x_offset').get_parameter_value().double_value
-        self.radar_z = self.get_parameter('radar_z_offset').get_parameter_value().double_value
-        self.corridor_hw = self.get_parameter('corridor_half_width_m').get_parameter_value().double_value
-        self.max_range = self.get_parameter('max_range_m').get_parameter_value().double_value
+        self.radar_x = self.get_parameter("radar_x_offset").get_parameter_value().double_value
+        self.radar_z = self.get_parameter("radar_z_offset").get_parameter_value().double_value
+        self.corridor_hw = (
+            self.get_parameter("corridor_half_width_m").get_parameter_value().double_value
+        )
+        self.max_range = self.get_parameter("max_range_m").get_parameter_value().double_value
 
         self.ego_speed = 0.0
         self.lane_valid = False
@@ -56,14 +58,16 @@ class RadarAebNode(Node):
         self.standstill_hold = False
         self.clear_frames = 0
 
-        self.create_subscription(Odometry, '/carla/hero/odometry', self._odom_cb, 1)
-        self.create_subscription(LaneState, '/lka/lane_state', self._lane_cb, 1)
-        self.create_subscription(Float32MultiArray, '/lka/lane_change_cmd', self._lc_cb, 10)
-        self.create_subscription(PointCloud2, '/carla/hero/radar_front', self._radar_cb, 1)
+        self.create_subscription(Odometry, "/carla/hero/odometry", self._odom_cb, 1)
+        self.create_subscription(LaneState, "/lka/lane_state", self._lane_cb, 1)
+        self.create_subscription(Float32MultiArray, "/lka/lane_change_cmd", self._lc_cb, 10)
+        self.create_subscription(PointCloud2, "/carla/hero/radar_front", self._radar_cb, 1)
 
-        self.aeb_pub = self.create_publisher(AebCommand, '/lka/aeb_cmd', 10)
-        self.dbg_pub = self.create_publisher(Float32MultiArray, '/lka/radar_debug_points', 1)
-        self.get_logger().info(f'Curved Corridor Radar Fuzzy AEB active (corridor=±{self.corridor_hw:.2f}m)')
+        self.aeb_pub = self.create_publisher(AebCommand, "/lka/aeb_cmd", 10)
+        self.dbg_pub = self.create_publisher(Float32MultiArray, "/lka/radar_debug_points", 1)
+        self.get_logger().info(
+            f"Curved Corridor Radar Fuzzy AEB active (corridor=±{self.corridor_hw:.2f}m)"
+        )
 
     def _odom_cb(self, msg: Odometry):
         self.ego_speed = math.hypot(msg.twist.twist.linear.x, msg.twist.twist.linear.y)
@@ -71,7 +75,11 @@ class RadarAebNode(Node):
     def _lane_cb(self, msg: LaneState):
         self.lane_valid = bool(msg.valid)
         if msg.valid and len(msg.poly_coeffs) >= 3:
-            self.poly_coeffs = [float(msg.poly_coeffs[0]), float(msg.poly_coeffs[1]), float(msg.poly_coeffs[2])]
+            self.poly_coeffs = [
+                float(msg.poly_coeffs[0]),
+                float(msg.poly_coeffs[1]),
+                float(msg.poly_coeffs[2]),
+            ]
             self.lane_stamp = time.monotonic()
 
     def _lc_cb(self, msg: Float32MultiArray):
@@ -79,7 +87,7 @@ class RadarAebNode(Node):
             self.lc_active = msg.data[0] > 0.5
             self.lc_dir = float(msg.data[1])
             self.lc_reverse = msg.data[4] > 0.5
-            self.lc_crossed = (len(msg.data) >= 10 and msg.data[9] > 0.5)
+            self.lc_crossed = len(msg.data) >= 10 and msg.data[9] > 0.5
             if self.lc_active:
                 self.standstill_hold = False
 
@@ -108,7 +116,9 @@ class RadarAebNode(Node):
         return float(sum(w * c for w, c in zip(weights, centers)) / denom)
 
     def _radar_cb(self, msg: PointCloud2):
-        pts = point_cloud2.read_points_numpy(msg, field_names=('x', 'y', 'z', 'Velocity'), skip_nans=True)
+        pts = point_cloud2.read_points_numpy(
+            msg, field_names=("x", "y", "z", "Velocity"), skip_nans=True
+        )
 
         use_poly = self.lane_valid and ((time.monotonic() - self.lane_stamp) < 0.5)
         c0, c1, c2 = self.poly_coeffs if use_poly else (0.0, 0.0, 0.0)
@@ -134,10 +144,12 @@ class RadarAebNode(Node):
             vel = vel[valid_mask]
 
             if len(x_s) > 0:
-                # During an active lane change, monitor the destination lane corridor so the stalled car
-                # in the old lane does not re-trigger AEB at tau=0
-                dest_shift = (self.lc_dir * 3.50) if (self.lc_active and not self.lc_crossed) else 0.0
-                y_lane = (c0 + dest_shift) + c1 * x_base + c2 * (x_base ** 2)
+                # During an active lane change, monitor the destination lane corridor so the
+                # stalled car in the old lane does not re-trigger AEB at tau=0
+                dest_shift = (
+                    (self.lc_dir * 3.50) if (self.lc_active and not self.lc_crossed) else 0.0
+                )
+                y_lane = (c0 + dest_shift) + c1 * x_base + c2 * (x_base**2)
                 lat_err = np.abs(y_base - y_lane)
                 corridor_mask = lat_err <= self.corridor_hw
 
@@ -153,7 +165,7 @@ class RadarAebNode(Node):
 
         cmd = AebCommand()
         cmd.header = msg.header
-        cmd.header.frame_id = 'base_link'
+        cmd.header.frame_id = "base_link"
 
         obstacle_detected = False
         min_dist = 99.0
@@ -171,7 +183,12 @@ class RadarAebNode(Node):
 
         if obstacle_detected:
             self.clear_frames = 0
-            if not self.lc_active and not self.lc_reverse and self.ego_speed < 0.35 and min_dist < 9.0:
+            if (
+                not self.lc_active
+                and not self.lc_reverse
+                and self.ego_speed < 0.35
+                and min_dist < 9.0
+            ):
                 self.standstill_hold = True
             elif min_dist > 10.5:
                 self.standstill_hold = False
@@ -187,8 +204,10 @@ class RadarAebNode(Node):
             cmd.relative_speed = float(closing_speed)
             cmd.state = 3
         elif obstacle_detected:
-            ttc = (min_dist / max(closing_speed, 0.05)) if closing_speed > 0.25 else (
-                1.5 if min_dist < 8.5 else 99.0
+            ttc = (
+                (min_dist / max(closing_speed, 0.05))
+                if closing_speed > 0.25
+                else (1.5 if min_dist < 8.5 else 99.0)
             )
             brake = self._compute_fuzzy_brake(ttc, min_dist)
             cmd.obstacle_distance = float(min_dist)
@@ -224,5 +243,5 @@ def main(args=None):
             rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

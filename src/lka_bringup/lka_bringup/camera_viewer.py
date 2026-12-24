@@ -9,14 +9,14 @@ from sensor_msgs.msg import Image
 
 class CameraViewerNode(Node):
     def __init__(self):
-        super().__init__('camera_viewer')
-        self.declare_parameter('image_topic', '/carla/hero/rgb_front/image')
-        self.declare_parameter('window_width', 960)
-        self.declare_parameter('window_height', 540)
+        super().__init__("camera_viewer")
+        self.declare_parameter("image_topic", "/carla/hero/rgb_front/image")
+        self.declare_parameter("window_width", 960)
+        self.declare_parameter("window_height", 540)
 
-        topic = self.get_parameter('image_topic').get_parameter_value().string_value
-        self.win_w = self.get_parameter('window_width').get_parameter_value().integer_value
-        self.win_h = self.get_parameter('window_height').get_parameter_value().integer_value
+        topic = self.get_parameter("image_topic").get_parameter_value().string_value
+        self.win_w = self.get_parameter("window_width").get_parameter_value().integer_value
+        self.win_h = self.get_parameter("window_height").get_parameter_value().integer_value
 
         self._lock = threading.Lock()
         self._latest_rgb = None
@@ -24,14 +24,14 @@ class CameraViewerNode(Node):
         self._fps = 0.0
 
         self.sub = self.create_subscription(Image, topic, self._image_cb, 1)
-        self.get_logger().info(f'Pygame camera viewer listening on {topic}')
+        self.get_logger().info(f"Pygame camera viewer listening on {topic}")
 
     def _image_cb(self, msg: Image):
         now = time.monotonic()
-        channels = 4 if msg.encoding == 'bgra8' else 3
+        channels = 4 if msg.encoding == "bgra8" else 3
         frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, channels))
 
-        if msg.encoding in ('bgr8', 'bgra8'):
+        if msg.encoding in ("bgr8", "bgra8"):
             rgb = frame[:, :, :3][:, :, ::-1]
         else:
             rgb = frame[:, :, :3]
@@ -59,9 +59,9 @@ def main(args=None):
 
     pygame.init()
     screen = pygame.display.set_mode((node.win_w, node.win_h))
-    topic_name = node.get_parameter('image_topic').get_parameter_value().string_value
-    pygame.display.set_caption(f'CARLA Stream ({topic_name})')
-    font = pygame.font.SysFont('monospace', 20, bold=True)
+    topic_name = node.get_parameter("image_topic").get_parameter_value().string_value
+    pygame.display.set_caption(f"CARLA Stream ({topic_name})")
+    font = pygame.font.SysFont("monospace", 20, bold=True)
     clock = pygame.time.Clock()
 
     running = True
@@ -77,11 +77,15 @@ def main(args=None):
                 if surf.get_size() != (node.win_w, node.win_h):
                     surf = pygame.transform.smoothscale(surf, (node.win_w, node.win_h))
                 screen.blit(surf, (0, 0))
-                hud = font.render(f'LIVE | {frame.shape[1]}x{frame.shape[0]} | {fps:.1f} FPS', True, (0, 255, 120))
+                hud = font.render(
+                    f"LIVE | {frame.shape[1]}x{frame.shape[0]} | {fps:.1f} FPS", True, (0, 255, 120)
+                )
                 screen.blit(hud, (14, 12))
             else:
                 screen.fill((20, 24, 30))
-                msg_surf = font.render('Waiting for CARLA bridge camera stream...', True, (220, 220, 220))
+                msg_surf = font.render(
+                    "Waiting for CARLA bridge camera stream...", True, (220, 220, 220)
+                )
                 rect = msg_surf.get_rect(center=(node.win_w // 2, node.win_h // 2))
                 screen.blit(msg_surf, rect)
 
@@ -96,5 +100,5 @@ def main(args=None):
             rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

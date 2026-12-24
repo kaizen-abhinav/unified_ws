@@ -31,16 +31,22 @@ class LaneChangeManagerNode(Node):
     """Executes smooth minimum-jerk quintic lane shifts when an obstacle is detected ahead."""
 
     def __init__(self):
-        super().__init__('lane_change_manager')
-        self.declare_parameter('trigger_distance_m', 34.0)
-        self.declare_parameter('lane_width_m', 3.50)
-        self.declare_parameter('maneuver_length_m', 22.0)
-        self.declare_parameter('maneuver_speed_kmh', 25.0)
+        super().__init__("lane_change_manager")
+        self.declare_parameter("trigger_distance_m", 34.0)
+        self.declare_parameter("lane_width_m", 3.50)
+        self.declare_parameter("maneuver_length_m", 22.0)
+        self.declare_parameter("maneuver_speed_kmh", 25.0)
 
-        self.trigger_dist_m = self.get_parameter('trigger_distance_m').get_parameter_value().double_value
-        self.default_lane_w = self.get_parameter('lane_width_m').get_parameter_value().double_value
-        self.default_len_m = self.get_parameter('maneuver_length_m').get_parameter_value().double_value
-        self.maneuver_speed_kmh = self.get_parameter('maneuver_speed_kmh').get_parameter_value().double_value
+        self.trigger_dist_m = (
+            self.get_parameter("trigger_distance_m").get_parameter_value().double_value
+        )
+        self.default_lane_w = self.get_parameter("lane_width_m").get_parameter_value().double_value
+        self.default_len_m = (
+            self.get_parameter("maneuver_length_m").get_parameter_value().double_value
+        )
+        self.maneuver_speed_kmh = (
+            self.get_parameter("maneuver_speed_kmh").get_parameter_value().double_value
+        )
 
         self.ego_speed = 0.0
         self.ego_yaw = 0.0
@@ -53,7 +59,7 @@ class LaneChangeManagerNode(Node):
         self.vis_adj = [0.0, 3.50, 0.0, -3.50]
         self.radar_pts = np.empty((0, 4), dtype=np.float32)
 
-        self.state = 'IDLE'
+        self.state = "IDLE"
         self.direction = 0.0
         self.target_width = self.default_lane_w
         self.eff_len_m = self.default_len_m
@@ -61,7 +67,7 @@ class LaneChangeManagerNode(Node):
         self.prev_c0 = 0.0
         self.switch_seq = 0
         self.cooldown_until = 0.0
-        self.status_str = 'LKA CRUISE'
+        self.status_str = "LKA CRUISE"
 
         self.s_dist = 0.0
         self.lat_progress_m = 0.0
@@ -72,24 +78,27 @@ class LaneChangeManagerNode(Node):
         self.carla_map = None
         self.hero = None
         try:
-            client = carla.Client('localhost', 2000)
+            client = carla.Client("localhost", 2000)
             client.set_timeout(2.0)
             self.world = client.get_world()
             self.carla_map = self.world.get_map()
         except Exception as exc:
-            self.get_logger().warn(f'CARLA blind-spot helper unavailable ({exc}); using vision+radar only')
+            self.get_logger().warn(
+                f"CARLA blind-spot helper unavailable ({exc}); using vision+radar only"
+            )
 
-        self.create_subscription(Odometry, '/carla/hero/odometry', self._odom_cb, 1)
-        self.create_subscription(AebCommand, '/lka/aeb_cmd', self._aeb_cb, 1)
-        self.create_subscription(LaneState, '/lka/lane_state', self._lane_cb, 1)
-        self.create_subscription(Float32MultiArray, '/lka/adjacent_lanes', self._adj_cb, 1)
-        self.create_subscription(Float32MultiArray, '/lka/radar_debug_points', self._radar_cb, 1)
+        self.create_subscription(Odometry, "/carla/hero/odometry", self._odom_cb, 1)
+        self.create_subscription(AebCommand, "/lka/aeb_cmd", self._aeb_cb, 1)
+        self.create_subscription(LaneState, "/lka/lane_state", self._lane_cb, 1)
+        self.create_subscription(Float32MultiArray, "/lka/adjacent_lanes", self._adj_cb, 1)
+        self.create_subscription(Float32MultiArray, "/lka/radar_debug_points", self._radar_cb, 1)
 
-        self.cmd_pub = self.create_publisher(Float32MultiArray, '/lka/lane_change_cmd', 10)
-        self.status_pub = self.create_publisher(String, '/lka/lane_change_status', 10)
+        self.cmd_pub = self.create_publisher(Float32MultiArray, "/lka/lane_change_cmd", 10)
+        self.status_pub = self.create_publisher(String, "/lka/lane_change_status", 10)
         self.timer = self.create_timer(0.05, self._step)
         self.get_logger().info(
-            f'Minimum-Jerk Quintic Lane Shift Manager active (trigger <= {self.trigger_dist_m:.1f}m, len={self.default_len_m:.1f}m)'
+            f"Minimum-Jerk Quintic Lane Shift Manager active "
+            f"(trigger <= {self.trigger_dist_m:.1f}m, len={self.default_len_m:.1f}m)"
         )
 
     def _find_hero(self):
@@ -97,8 +106,8 @@ class LaneChangeManagerNode(Node):
             return None
         if self.hero is not None and self.hero.is_alive:
             return self.hero
-        for actor in self.world.get_actors().filter('vehicle.*'):
-            if actor.attributes.get('role_name') == 'hero':
+        for actor in self.world.get_actors().filter("vehicle.*"):
+            if actor.attributes.get("role_name") == "hero":
                 self.hero = actor
                 return actor
         return None
@@ -114,7 +123,11 @@ class LaneChangeManagerNode(Node):
     def _lane_cb(self, msg: LaneState):
         self.lane_valid = bool(msg.valid)
         if msg.valid and len(msg.poly_coeffs) >= 3:
-            self.poly_coeffs = [float(msg.poly_coeffs[0]), float(msg.poly_coeffs[1]), float(msg.poly_coeffs[2])]
+            self.poly_coeffs = [
+                float(msg.poly_coeffs[0]),
+                float(msg.poly_coeffs[1]),
+                float(msg.poly_coeffs[2]),
+            ]
             self.lane_curvature = float(msg.curvature)
 
     def _adj_cb(self, msg: Float32MultiArray):
@@ -133,18 +146,32 @@ class LaneChangeManagerNode(Node):
             return False, False
         tf = hero.get_transform()
         fwd = tf.get_forward_vector()
-        wp = self.carla_map.get_waypoint(tf.location, project_to_road=True, lane_type=carla.LaneType.Driving)
+        wp = self.carla_map.get_waypoint(
+            tf.location, project_to_road=True, lane_type=carla.LaneType.Driving
+        )
         if wp is None:
             return False, False
         if _dot2d(wp.transform.get_forward_vector(), fwd) < 0.3:
             for c in (wp.get_left_lane(), wp.get_right_lane()):
-                if c is not None and c.lane_type == carla.LaneType.Driving and _dot2d(c.transform.get_forward_vector(), fwd) > 0.5:
+                if (
+                    c is not None
+                    and c.lane_type == carla.LaneType.Driving
+                    and _dot2d(c.transform.get_forward_vector(), fwd) > 0.5
+                ):
                     wp = c
                     break
         l_wp = wp.get_left_lane()
         r_wp = wp.get_right_lane()
-        l_ok = (l_wp is not None and l_wp.lane_type == carla.LaneType.Driving and _dot2d(l_wp.transform.get_forward_vector(), fwd) > 0.5)
-        r_ok = (r_wp is not None and r_wp.lane_type == carla.LaneType.Driving and _dot2d(r_wp.transform.get_forward_vector(), fwd) > 0.5)
+        l_ok = (
+            l_wp is not None
+            and l_wp.lane_type == carla.LaneType.Driving
+            and _dot2d(l_wp.transform.get_forward_vector(), fwd) > 0.5
+        )
+        r_ok = (
+            r_wp is not None
+            and r_wp.lane_type == carla.LaneType.Driving
+            and _dot2d(r_wp.transform.get_forward_vector(), fwd) > 0.5
+        )
         return l_ok, r_ok
 
     def _is_side_clear(self, lane_offset_y: float) -> bool:
@@ -155,11 +182,11 @@ class LaneChangeManagerNode(Node):
             xb = self.radar_pts[:, 0]
             yb = self.radar_pts[:, 1]
             in_range = (xb >= 0.5) & (xb <= 38.0)
-            y_target = (c0 + lane_offset_y) + c1 * xb + c2 * (xb ** 2)
+            y_target = (c0 + lane_offset_y) + c1 * xb + c2 * (xb**2)
             if np.sum(in_range & (np.abs(yb - y_target) <= 1.35)) >= 1:
                 return False
 
-        # Extended adjacent-lane envelope (-16m behind to +42m ahead) so we never merge behind slow traffic
+        # Extended adjacent-lane envelope (-16m behind to +42m ahead) to avoid slow traffic
         hero = self._find_hero()
         if hero is not None and self.world is not None:
             h_tf = hero.get_transform()
@@ -167,7 +194,7 @@ class LaneChangeManagerNode(Node):
             fwd = h_tf.get_forward_vector()
             left_x, left_y = -fwd.y, fwd.x
 
-            for actor in self.world.get_actors().filter('vehicle.*'):
+            for actor in self.world.get_actors().filter("vehicle.*"):
                 if actor.id == hero.id or not actor.is_alive:
                     continue
                 loc = actor.get_location()
@@ -208,10 +235,11 @@ class LaneChangeManagerNode(Node):
         self.road_yaw = self.ego_yaw + (math.atan(self.poly_coeffs[1]) if self.lane_valid else 0.0)
         self.prev_c0 = self.poly_coeffs[0]
         self.crossed_divider = False
-        self.state = 'CHANGING'
-        side_name = 'LEFT' if direction > 0 else 'RIGHT'
+        self.state = "CHANGING"
+        side_name = "LEFT" if direction > 0 else "RIGHT"
         self.get_logger().info(
-            f'Obstacle ahead at {self.aeb_dist:.1f}m -> quintic shift {side_name} over {self.eff_len_m:.1f}m'
+            f"Obstacle ahead at {self.aeb_dist:.1f}m -> "
+            f"quintic shift {side_name} over {self.eff_len_m:.1f}m"
         )
 
     def _step(self):
@@ -228,7 +256,7 @@ class LaneChangeManagerNode(Node):
         fallback_psi = 0.0
         tau = 0.0
 
-        if self.state == 'IDLE':
+        if self.state == "IDLE":
             obstacle_ahead = (self.aeb_state >= 1) and (2.0 < self.aeb_dist <= self.trigger_dist_m)
             # Only initiate moving lane shift when car is settled near center of current lane
             centered_in_lane = (not self.lane_valid) or (abs(self.poly_coeffs[0]) < 0.75)
@@ -237,11 +265,11 @@ class LaneChangeManagerNode(Node):
                 if chosen_dir != 0.0:
                     self._begin_changing(chosen_dir, chosen_w)
                 else:
-                    self.status_str = f'OBSTACLE ({self.aeb_dist:.1f}m) - ADJACENT BUSY'
+                    self.status_str = f"OBSTACLE ({self.aeb_dist:.1f}m) - ADJACENT BUSY"
             else:
-                self.status_str = 'LKA CRUISE'
+                self.status_str = "LKA CRUISE"
 
-        if self.state == 'CHANGING':
+        if self.state == "CHANGING":
             active = 1.0
             speed_cap = self.maneuver_speed_kmh
 
@@ -252,9 +280,9 @@ class LaneChangeManagerNode(Node):
             self.lat_progress_m += math.sin(rel_yaw) * ds
 
             tau = min(1.0, max(0.0, self.s_dist / self.eff_len_m))
-            # Minimum-jerk quintic polynomial: zero initial & final lateral velocity and acceleration
-            s = (tau ** 3) * (10.0 - 15.0 * tau + 6.0 * (tau ** 2))
-            ds_dtau = 30.0 * (tau ** 2) * ((1.0 - tau) ** 2)
+            # Minimum-jerk quintic polynomial: zero initial/final lateral velocity & acceleration
+            s = (tau**3) * (10.0 - 15.0 * tau + 6.0 * (tau**2))
+            ds_dtau = 30.0 * (tau**2) * ((1.0 - tau) ** 2)
 
             y_des = self.direction * self.target_width * s
             dy_ds = self.direction * self.target_width * (ds_dtau / self.eff_len_m)
@@ -279,18 +307,19 @@ class LaneChangeManagerNode(Node):
             fallback_cte = float(y_des - self.lat_progress_m)
             fallback_psi = float(head_offset - rel_yaw)
 
-            side_name = 'LEFT' if self.direction > 0 else 'RIGHT'
-            self.status_str = f'LANE SHIFT {side_name} ({int(tau * 100)}%)'
+            side_name = "LEFT" if self.direction > 0 else "RIGHT"
+            self.status_str = f"LANE SHIFT {side_name} ({int(tau * 100)}%)"
 
             settled_vis = self.lane_valid and self.crossed_divider and abs(c0 + lat_offset) < 0.35
             settled_odom = abs(self.lat_progress_m - self.direction * self.target_width) < 0.35
             if tau >= 1.0 and (settled_vis or settled_odom):
-                self.state = 'IDLE'
+                self.state = "IDLE"
                 self.direction = 0.0
                 self.crossed_divider = False
-                self.cooldown_until = now + 3.5; self.switch_seq += 1
-                self.status_str = 'LKA CRUISE'
-                self.get_logger().info(f'Completed {side_name} lane shift; resuming 35 km/h cruise')
+                self.cooldown_until = now + 3.5
+                self.switch_seq += 1
+                self.status_str = "LKA CRUISE"
+                self.get_logger().info(f"Completed {side_name} lane shift; resuming 35 km/h cruise")
 
         cmd = Float32MultiArray()
         cmd.data = [
@@ -326,5 +355,5 @@ def main(args=None):
             rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

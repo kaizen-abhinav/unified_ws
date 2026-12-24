@@ -15,17 +15,17 @@ def gaussian_radius(det_size, min_overlap: float = 0.7):
     a1 = 1.0
     b1 = height + width
     c1 = width * height * (1.0 - min_overlap) / (1.0 + min_overlap)
-    r1 = (b1 + np.sqrt(max(0.0, b1 ** 2 - 4.0 * a1 * c1))) / 2.0
+    r1 = (b1 + np.sqrt(max(0.0, b1**2 - 4.0 * a1 * c1))) / 2.0
 
     a2 = 4.0
     b2 = 2.0 * (height + width)
     c2 = (1.0 - min_overlap) * width * height
-    r2 = (b2 + np.sqrt(max(0.0, b2 ** 2 - 4.0 * a2 * c2))) / 2.0
+    r2 = (b2 + np.sqrt(max(0.0, b2**2 - 4.0 * a2 * c2))) / 2.0
 
     a3 = 4.0 * min_overlap
     b3 = -2.0 * min_overlap * (height + width)
     c3 = (min_overlap - 1.0) * width * height
-    r3 = (b3 + np.sqrt(max(0.0, b3 ** 2 - 4.0 * a3 * c3))) / 2.0
+    r3 = (b3 + np.sqrt(max(0.0, b3**2 - 4.0 * a3 * c3))) / 2.0
     return max(1, int(min(r1, r2, r3)))
 
 
@@ -34,7 +34,7 @@ def draw_gaussian(heatmap: np.ndarray, center, radius: int):
     sigma = diameter / 6.0
     x = np.arange(0, diameter, dtype=np.float32) - radius
     y = x[:, None]
-    g = np.exp(-(x ** 2 + y ** 2) / (2.0 * sigma ** 2))
+    g = np.exp(-(x**2 + y**2) / (2.0 * sigma**2))
 
     cx, cy = center
     h, w = heatmap.shape
@@ -42,8 +42,8 @@ def draw_gaussian(heatmap: np.ndarray, center, radius: int):
     top, bottom = min(cy, radius), min(h - cy, radius + 1)
 
     if left + right > 0 and top + bottom > 0:
-        masked_hm = heatmap[cy - top:cy + bottom, cx - left:cx + right]
-        masked_g = g[radius - top:radius + bottom, radius - left:radius + right]
+        masked_hm = heatmap[cy - top : cy + bottom, cx - left : cx + right]
+        masked_g = g[radius - top : radius + bottom, radius - left : radius + right]
         np.maximum(masked_hm, masked_g, out=masked_hm)
 
 
@@ -64,27 +64,29 @@ def focal_loss(pred_logits: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
 
 class MultiTaskTrainerNode(Node):
     def __init__(self):
-        super().__init__('multitask_head_trainer')
-        self.declare_parameter('target_samples', 240)
-        self.declare_parameter('epochs', 25)
-        self.target_samples = self.get_parameter('target_samples').get_parameter_value().integer_value
-        self.epochs = self.get_parameter('epochs').get_parameter_value().integer_value
+        super().__init__("multitask_head_trainer")
+        self.declare_parameter("target_samples", 240)
+        self.declare_parameter("epochs", 25)
+        self.target_samples = (
+            self.get_parameter("target_samples").get_parameter_value().integer_value
+        )
+        self.epochs = self.get_parameter("epochs").get_parameter_value().integer_value
 
-        self.client = carla.Client('localhost', 2000)
+        self.client = carla.Client("localhost", 2000)
         self.client.set_timeout(5.0)
         self.world = self.client.get_world()
 
         self.hero = None
-        for actor in self.world.get_actors().filter('vehicle.*'):
-            if actor.attributes.get('role_name') == 'hero':
+        for actor in self.world.get_actors().filter("vehicle.*"):
+            if actor.attributes.get("role_name") == "hero":
                 self.hero = actor
                 break
 
         if self.hero is not None:
             self.hero.set_autopilot(True)
-            self.get_logger().info('Enabled hero autopilot to collect Town04 traffic views...')
+            self.get_logger().info("Enabled hero autopilot to collect Town04 traffic views...")
         else:
-            self.get_logger().error('Hero vehicle not found!')
+            self.get_logger().error("Hero vehicle not found!")
 
         self.cx = 640.0
         self.cy = 360.0
@@ -97,7 +99,7 @@ class MultiTaskTrainerNode(Node):
         self.samples = []
         self._rx_count = 0
         self.done_collecting = False
-        self.sub = self.create_subscription(Image, '/carla/hero/rgb_front/image', self._img_cb, 1)
+        self.sub = self.create_subscription(Image, "/carla/hero/rgb_front/image", self._img_cb, 1)
 
     def _extract_gt_boxes(self):
         if self.hero is None or not self.hero.is_alive:
@@ -109,7 +111,7 @@ class MultiTaskTrainerNode(Node):
         w2c = np.array(cam_tf.get_inverse_matrix(), dtype=np.float64)
 
         raw_boxes = []
-        for actor in self.world.get_actors().filter('vehicle.*'):
+        for actor in self.world.get_actors().filter("vehicle.*"):
             if actor.id == self.hero.id or not actor.is_alive:
                 continue
             dist = cam_loc.distance(actor.get_location())
@@ -196,7 +198,7 @@ class MultiTaskTrainerNode(Node):
         if len(boxes) == 0 and (self._rx_count % 4 != 0):
             return
 
-        channels = 4 if msg.encoding == 'bgra8' else 3
+        channels = 4 if msg.encoding == "bgra8" else 3
         raw = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, channels))
         rgb = cv2.cvtColor(np.ascontiguousarray(raw[:, :, :3]), cv2.COLOR_BGR2RGB)
         resized = cv2.resize(rgb, (800, 288), interpolation=cv2.INTER_LINEAR)
@@ -207,7 +209,8 @@ class MultiTaskTrainerNode(Node):
 
         if len(self.samples) == 1 or len(self.samples) % 30 == 0:
             self.get_logger().info(
-                f'Collected {len(self.samples)}/{self.target_samples} frames (boxes in current frame={len(boxes)})'
+                f"Collected {len(self.samples)}/{self.target_samples} frames "
+                f"(boxes in current frame={len(boxes)})"
             )
 
         if len(self.samples) >= self.target_samples:
@@ -217,13 +220,15 @@ class MultiTaskTrainerNode(Node):
                 self.hero.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0))
 
     def train_and_save(self):
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        base_ckpt = os.path.expanduser('~/lka_ws/models/UFLD-SO_ResNet34.pth')
-        out_ckpt = os.path.expanduser('~/lka_ws/models/MultiTask_ResNet34.pth')
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        base_ckpt = os.path.expanduser("~/lka_ws/models/UFLD-SO_ResNet34.pth")
+        out_ckpt = os.path.expanduser("~/lka_ws/models/MultiTask_ResNet34.pth")
 
         model = MultiTaskResNet34().to(device)
         missing, _ = model.load_carlane_backbone_and_lanes(base_ckpt, device)
-        self.get_logger().info(f'Initialized MultiTaskResNet34 (new FPN head tensors={len(missing)})')
+        self.get_logger().info(
+            f"Initialized MultiTaskResNet34 (new FPN head tensors={len(missing)})"
+        )
 
         for param in model.model.parameters():
             param.requires_grad = False
@@ -244,7 +249,7 @@ class MultiTaskTrainerNode(Node):
 
         batch_size = 16
         n = len(self.samples)
-        self.get_logger().info(f'Training FPNVehicleHead for {self.epochs} epochs on {device}...')
+        self.get_logger().info(f"Training FPNVehicleHead for {self.epochs} epochs on {device}...")
 
         for epoch in range(1, self.epochs + 1):
             model.det_head.train()
@@ -253,7 +258,7 @@ class MultiTaskTrainerNode(Node):
             steps = 0
 
             for i in range(0, n, batch_size):
-                idx = perm[i:i + batch_size]
+                idx = perm[i : i + batch_size]
                 bx = imgs[idx].to(device)
                 b_hm = hms[idx].to(device)
                 b_wh = whs[idx].to(device)
@@ -267,8 +272,8 @@ class MultiTaskTrainerNode(Node):
 
                 l_hm = focal_loss(p_hm, b_hm)
                 num_obj = torch.clamp(b_mask.sum(), min=1.0)
-                l_wh = (F.l1_loss(p_wh, b_wh, reduction='none') * b_mask).sum() / num_obj
-                l_reg = (F.l1_loss(p_reg, b_reg, reduction='none') * b_mask).sum() / num_obj
+                l_wh = (F.l1_loss(p_wh, b_wh, reduction="none") * b_mask).sum() / num_obj
+                l_reg = (F.l1_loss(p_reg, b_reg, reduction="none") * b_mask).sum() / num_obj
 
                 loss = l_hm + 12.0 * l_wh + 1.0 * l_reg
 
@@ -281,10 +286,12 @@ class MultiTaskTrainerNode(Node):
 
             scheduler.step()
             if epoch % 5 == 0 or epoch == 1:
-                self.get_logger().info(f'Epoch {epoch:02d}/{self.epochs} | loss={total_loss / max(1, steps):.4f}')
+                self.get_logger().info(
+                    f"Epoch {epoch:02d}/{self.epochs} | loss={total_loss / max(1, steps):.4f}"
+                )
 
-        torch.save({'model': model.state_dict()}, out_ckpt)
-        self.get_logger().info(f'Saved unified multi-task checkpoint to {out_ckpt}!')
+        torch.save({"model": model.state_dict()}, out_ckpt)
+        self.get_logger().info(f"Saved unified multi-task checkpoint to {out_ckpt}!")
 
 
 def main(args=None):
@@ -305,5 +312,5 @@ def main(args=None):
             rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

@@ -31,7 +31,14 @@ class ResNet34Backbone(nn.Module):
 
 
 class UFLDResNet34(nn.Module):
-    def __init__(self, griding_num: int = 100, num_rows: int = 56, num_lanes: int = 4, input_h: int = 288, input_w: int = 800):
+    def __init__(
+        self,
+        griding_num: int = 100,
+        num_rows: int = 56,
+        num_lanes: int = 4,
+        input_h: int = 288,
+        input_w: int = 800,
+    ):
         super().__init__()
         self.griding_num = griding_num
         self.num_rows = num_rows
@@ -60,11 +67,11 @@ class UFLDResNet34(nn.Module):
 
     def load_carlane_weights(self, ckpt_path: str, device: torch.device):
         raw = torch.load(ckpt_path, map_location=device)
-        state = raw.get('model', raw.get('state_dict', raw))
+        state = raw.get("model", raw.get("state_dict", raw))
         cleaned = {}
         for k, v in state.items():
-            key = k[7:] if k.startswith('module.') else k
-            if not key.startswith('aux_header'):
+            key = k[7:] if k.startswith("module.") else k
+            if not key.startswith("aux_header"):
                 cleaned[key] = v
         missing, unexpected = self.load_state_dict(cleaned, strict=False)
         return missing, unexpected

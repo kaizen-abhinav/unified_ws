@@ -1,5 +1,4 @@
 import os
-import time
 import cv2
 import numpy as np
 import torch
@@ -12,33 +11,36 @@ from lka_msgs.msg import LaneState, AebCommand
 from lka_perception.multitask_resnet34 import MultiTaskResNet34
 from lka_perception.ipm_poly_bridge import IpmPolynomialBridge
 
-
-AEB_STATE_NAMES = {0: 'NORMAL', 1: 'PRE_BRAKE', 2: 'FULL_AEB', 3: 'HOLD'}
+AEB_STATE_NAMES = {0: "NORMAL", 1: "PRE_BRAKE", 2: "FULL_AEB", 3: "HOLD"}
 
 
 class MultiTaskPerceptionNode(Node):
     def __init__(self):
-        super().__init__('multitask_perception_node')
-        default_mt_weights = os.path.expanduser('~/lka_ws/models/MultiTask_ResNet34.pth')
-        fallback_weights = os.path.expanduser('~/lka_ws/models/UFLD-SO_ResNet34.pth')
+        super().__init__("multitask_perception_node")
+        default_mt_weights = os.path.expanduser("~/lka_ws/models/MultiTask_ResNet34.pth")
+        fallback_weights = os.path.expanduser("~/lka_ws/models/UFLD-SO_ResNet34.pth")
 
-        self.declare_parameter('weights_path', default_mt_weights)
-        self.declare_parameter('fallback_weights_path', fallback_weights)
-        self.declare_parameter('image_topic', '/carla/hero/rgb_front/image')
-        self.declare_parameter('ema_alpha', 0.45)
-        self.declare_parameter('half_lane_width_m', 1.75)
-        self.declare_parameter('corridor_half_width_m', 1.10)
-        self.declare_parameter('det_score_thresh', 0.45)
+        self.declare_parameter("weights_path", default_mt_weights)
+        self.declare_parameter("fallback_weights_path", fallback_weights)
+        self.declare_parameter("image_topic", "/carla/hero/rgb_front/image")
+        self.declare_parameter("ema_alpha", 0.45)
+        self.declare_parameter("half_lane_width_m", 1.75)
+        self.declare_parameter("corridor_half_width_m", 1.10)
+        self.declare_parameter("det_score_thresh", 0.45)
 
-        weights_path = self.get_parameter('weights_path').get_parameter_value().string_value
-        fallback_path = self.get_parameter('fallback_weights_path').get_parameter_value().string_value
-        image_topic = self.get_parameter('image_topic').get_parameter_value().string_value
-        ema_alpha = self.get_parameter('ema_alpha').get_parameter_value().double_value
-        half_width = self.get_parameter('half_lane_width_m').get_parameter_value().double_value
-        self.corridor_hw = self.get_parameter('corridor_half_width_m').get_parameter_value().double_value
-        self.det_thresh = self.get_parameter('det_score_thresh').get_parameter_value().double_value
+        weights_path = self.get_parameter("weights_path").get_parameter_value().string_value
+        fallback_path = (
+            self.get_parameter("fallback_weights_path").get_parameter_value().string_value
+        )
+        image_topic = self.get_parameter("image_topic").get_parameter_value().string_value
+        ema_alpha = self.get_parameter("ema_alpha").get_parameter_value().double_value
+        half_width = self.get_parameter("half_lane_width_m").get_parameter_value().double_value
+        self.corridor_hw = (
+            self.get_parameter("corridor_half_width_m").get_parameter_value().double_value
+        )
+        self.det_thresh = self.get_parameter("det_score_thresh").get_parameter_value().double_value
 
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.input_h = 288
         self.input_w = 800
         self.griding_num = 100
@@ -56,16 +58,17 @@ class MultiTaskPerceptionNode(Node):
         if os.path.isfile(weights_path):
             missing, unexpected = self.net.load_multitask_weights(weights_path, self.device)
             self.get_logger().info(
-                f'Loaded UNIFIED MultiTask ResNet-34 weights on {self.device} '
-                f'(missing={len(missing)}, unexpected={len(unexpected)})'
+                f"Loaded UNIFIED MultiTask ResNet-34 weights on {self.device} "
+                f"(missing={len(missing)}, unexpected={len(unexpected)})"
             )
         elif os.path.isfile(fallback_path):
             self.net.load_carlane_backbone_and_lanes(fallback_path, self.device)
             self.get_logger().warn(
-                f'{weights_path} not found; loaded CARLANE lane weights only. Run train_multitask_head first!'
+                f"{weights_path} not found; loaded CARLANE lane weights only. "
+                "Run train_multitask_head first!"
             )
         else:
-            self.get_logger().error('No model weights found!')
+            self.get_logger().error("No model weights found!")
 
         self.net.eval()
 
@@ -88,14 +91,16 @@ class MultiTaskPerceptionNode(Node):
         self.latest_aeb = AebCommand()
         self.radar_pts = np.empty((0, 4), dtype=np.float32)
 
-        self.lane_pub = self.create_publisher(LaneState, '/lka/lane_state', 10)
-        self.det_pub = self.create_publisher(Float32MultiArray, '/lka/detected_vehicles', 10)
-        self.debug_pub = self.create_publisher(Image, '/lka/debug_lane_image', 1)
+        self.lane_pub = self.create_publisher(LaneState, "/lka/lane_state", 10)
+        self.det_pub = self.create_publisher(Float32MultiArray, "/lka/detected_vehicles", 10)
+        self.debug_pub = self.create_publisher(Image, "/lka/debug_lane_image", 1)
 
         self.create_subscription(Image, image_topic, self._image_cb, 1)
-        self.create_subscription(AebCommand, '/lka/aeb_cmd', self._aeb_cb, 1)
-        self.create_subscription(Float32MultiArray, '/lka/radar_debug_points', self._radar_dbg_cb, 1)
-        self.get_logger().info(f'MultiTaskPerceptionNode active on {image_topic}')
+        self.create_subscription(AebCommand, "/lka/aeb_cmd", self._aeb_cb, 1)
+        self.create_subscription(
+            Float32MultiArray, "/lka/radar_debug_points", self._radar_dbg_cb, 1
+        )
+        self.get_logger().info(f"MultiTaskPerceptionNode active on {image_topic}")
 
     def _aeb_cb(self, msg: AebCommand):
         self.latest_aeb = msg
@@ -131,7 +136,9 @@ class MultiTaskPerceptionNode(Node):
                         u = (loc[row_i, lane_i] * col_sample_w - 1.0) * scale_x
                         v = self.row_anchors_720[row_i]
                         pts.append((u, v))
-            lanes_uv.append(np.array(pts, dtype=np.float32) if pts else np.empty((0, 2), dtype=np.float32))
+            lanes_uv.append(
+                np.array(pts, dtype=np.float32) if pts else np.empty((0, 2), dtype=np.float32)
+            )
         return lanes_uv
 
     @staticmethod
@@ -161,14 +168,16 @@ class MultiTaskPerceptionNode(Node):
         return np.column_stack((u, v)).astype(np.int32)
 
     def _image_cb(self, msg: Image):
-        channels = 4 if msg.encoding == 'bgra8' else 3
+        channels = 4 if msg.encoding == "bgra8" else 3
         raw = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, channels))
         bgr = np.ascontiguousarray(raw[:, :, :3])
 
         with torch.no_grad():
             lane_logits, det_outputs = self.net(self._preprocess(bgr))
 
-        boxes = self.net.decode_detections(det_outputs, score_thresh=self.det_thresh, orig_w=1280, orig_h=720)
+        boxes = self.net.decode_detections(
+            det_outputs, score_thresh=self.det_thresh, orig_w=1280, orig_h=720
+        )
         lanes_uv = self._decode_lanes(lane_logits)
 
         ego_left_uv = self._mask_vehicle_occluded_lanes(lanes_uv[1], boxes)
@@ -178,7 +187,7 @@ class MultiTaskPerceptionNode(Node):
 
         state_msg = LaneState()
         state_msg.header = msg.header
-        state_msg.header.frame_id = 'base_link'
+        state_msg.header.frame_id = "base_link"
         state_msg.valid = bool(valid)
 
         if valid and coeffs is not None:
@@ -211,10 +220,14 @@ class MultiTaskPerceptionNode(Node):
 
             if valid and coeffs is not None:
                 xs = np.linspace(4.5, 28.0, 32)
-                ys = coeffs[0] + coeffs[1] * xs + coeffs[2] * (xs ** 2)
+                ys = coeffs[0] + coeffs[1] * xs + coeffs[2] * (xs**2)
                 center_uv = self.bridge.base_link_to_pixels(np.column_stack((xs, ys)))
-                left_corr_uv = self.bridge.base_link_to_pixels(np.column_stack((xs, ys + self.corridor_hw)))
-                right_corr_uv = self.bridge.base_link_to_pixels(np.column_stack((xs, ys - self.corridor_hw)))
+                left_corr_uv = self.bridge.base_link_to_pixels(
+                    np.column_stack((xs, ys + self.corridor_hw))
+                )
+                right_corr_uv = self.bridge.base_link_to_pixels(
+                    np.column_stack((xs, ys - self.corridor_hw))
+                )
 
                 if len(left_corr_uv) >= 2:
                     cv2.polylines(vis, [left_corr_uv.reshape(-1, 1, 2)], False, (255, 220, 0), 2)
@@ -222,9 +235,12 @@ class MultiTaskPerceptionNode(Node):
                     cv2.polylines(vis, [right_corr_uv.reshape(-1, 1, 2)], False, (255, 220, 0), 2)
                 if len(center_uv) >= 2:
                     cv2.polylines(vis, [center_uv.reshape(-1, 1, 2)], False, (0, 255, 100), 3)
-                lka_hud = f'MultiTask ResNet34 | e_fa={state_msg.cross_track_error:+.2f}m | veh={len(enriched_boxes)}'
+                lka_hud = (
+                    f"MultiTask ResNet34 | e_fa={state_msg.cross_track_error:+.2f}m "
+                    f"| veh={len(enriched_boxes)}"
+                )
             else:
-                lka_hud = f'MultiTask ResNet34 | NO LANES | veh={len(enriched_boxes)}'
+                lka_hud = f"MultiTask ResNet34 | NO LANES | veh={len(enriched_boxes)}"
 
             # Project radar points & match with visual boxes for display
             radar_uv_in = []
@@ -240,23 +256,38 @@ class MultiTaskPerceptionNode(Node):
                             cv2.circle(vis, (int(u), int(v)), 4, (170, 170, 170), -1)
 
             for x1, y1, x2, y2, score, est_dist in enriched_boxes:
-                fused = any((x1 - 20 <= ru <= x2 + 20) and (y1 - 20 <= rv <= y2 + 20) for ru, rv in radar_uv_in)
+                fused = any(
+                    (x1 - 20 <= ru <= x2 + 20) and (y1 - 20 <= rv <= y2 + 20)
+                    for ru, rv in radar_uv_in
+                )
                 box_color = (0, 60, 255) if fused else (0, 215, 255)
-                tag = f'FUSED {score:.2f} ~{est_dist:.0f}m' if fused else f'VEH {score:.2f} ~{est_dist:.0f}m'
+                tag = (
+                    f"FUSED {score:.2f} ~{est_dist:.0f}m"
+                    if fused
+                    else f"VEH {score:.2f} ~{est_dist:.0f}m"
+                )
                 cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), box_color, 2)
-                cv2.putText(vis, tag, (int(x1), max(22, int(y1) - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.58, box_color, 2)
+                cv2.putText(
+                    vis,
+                    tag,
+                    (int(x1), max(22, int(y1) - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.58,
+                    box_color,
+                    2,
+                )
 
             aeb = self.latest_aeb
-            st_name = AEB_STATE_NAMES.get(int(aeb.state), 'NORMAL')
+            st_name = AEB_STATE_NAMES.get(int(aeb.state), "NORMAL")
             if aeb.active:
                 aeb_color = (0, 0, 255) if aeb.state >= 2 else (0, 165, 255)
                 aeb_hud = (
-                    f'AEB: {st_name} | gap={aeb.obstacle_distance:.1f}m | '
-                    f'v_rel={aeb.relative_speed:.1f}m/s | brk={aeb.brake * 100:.0f}%'
+                    f"AEB: {st_name} | gap={aeb.obstacle_distance:.1f}m | "
+                    f"v_rel={aeb.relative_speed:.1f}m/s | brk={aeb.brake * 100:.0f}%"
                 )
             else:
                 aeb_color = (0, 255, 120)
-                aeb_hud = 'AEB: NORMAL | FUSED CORRIDOR CLEAR'
+                aeb_hud = "AEB: NORMAL | FUSED CORRIDOR CLEAR"
 
             cv2.putText(vis, lka_hud, (18, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 120), 2)
             cv2.putText(vis, aeb_hud, (18, 106), cv2.FONT_HERSHEY_SIMPLEX, 0.85, aeb_color, 2)
@@ -265,7 +296,7 @@ class MultiTaskPerceptionNode(Node):
             dbg.header = msg.header
             dbg.height = vis.shape[0]
             dbg.width = vis.shape[1]
-            dbg.encoding = 'bgr8'
+            dbg.encoding = "bgr8"
             dbg.is_bigendian = 0
             dbg.step = vis.strides[0]
             dbg._data = memoryview(vis.ravel())
@@ -285,5 +316,5 @@ def main(args=None):
             rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

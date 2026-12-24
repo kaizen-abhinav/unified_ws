@@ -1,0 +1,2 @@
+elapsed_s,rmw,cpu_total_pct,cpu_max_core_pct,ctx_switches_per_s,ram_used_gb,ram_avail_gb,page_cache_gb,buffers_gb,shm_used_mb,swap_used_mb,ros_nodes_rss_mb,gpu_util_pct,gpu_mem_ctrl_pct,vram_used_mb,gpu_temp_c,gpu_power_w,cam_hz,lane_hz,det_hz,aeb_hz,cam_transport_ms,det_infer_ms,cte_m,heading_err_rad,curvature,aeb_state,aeb_brake,tl_state
+0.04,rmw_cyclonedds_cpp,85.69,100.0,249794.2,11.413,3.819,4.148,0.074,24.46,1512.9,3812.1,62.0,15.0,4403.0,66.0,31.06,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0,0.0,0

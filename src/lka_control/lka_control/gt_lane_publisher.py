@@ -8,16 +8,16 @@ from lka_msgs.msg import LaneState
 
 class GtLanePublisher(Node):
     def __init__(self):
-        super().__init__('gt_lane_publisher')
-        self.declare_parameter('host', 'localhost')
-        self.declare_parameter('port', 2000)
-        self.declare_parameter('wheelbase', 2.875)
-        self.declare_parameter('lookahead_m', 16.0)
+        super().__init__("gt_lane_publisher")
+        self.declare_parameter("host", "localhost")
+        self.declare_parameter("port", 2000)
+        self.declare_parameter("wheelbase", 2.875)
+        self.declare_parameter("lookahead_m", 16.0)
 
-        host = self.get_parameter('host').get_parameter_value().string_value
-        port = self.get_parameter('port').get_parameter_value().integer_value
-        self.wheelbase = self.get_parameter('wheelbase').get_parameter_value().double_value
-        self.lookahead_m = self.get_parameter('lookahead_m').get_parameter_value().double_value
+        host = self.get_parameter("host").get_parameter_value().string_value
+        port = self.get_parameter("port").get_parameter_value().integer_value
+        self.wheelbase = self.get_parameter("wheelbase").get_parameter_value().double_value
+        self.lookahead_m = self.get_parameter("lookahead_m").get_parameter_value().double_value
 
         self.client = carla.Client(host, port)
         self.client.set_timeout(10.0)
@@ -25,9 +25,9 @@ class GtLanePublisher(Node):
         self.carla_map = self.world.get_map()
         self.hero = None
 
-        self.pub = self.create_publisher(LaneState, '/lka/lane_state', 10)
+        self.pub = self.create_publisher(LaneState, "/lka/lane_state", 10)
         self.timer = self.create_timer(0.05, self._timer_cb)
-        self.get_logger().info('Ground-Truth HD Map Lane Publisher started on /lka/lane_state')
+        self.get_logger().info("Ground-Truth HD Map Lane Publisher started on /lka/lane_state")
 
     def _find_hero(self):
         if self.hero is not None and self.hero.is_alive:
@@ -35,8 +35,11 @@ class GtLanePublisher(Node):
         self.world = self.client.get_world()
         self.carla_map = self.world.get_map()
         self.hero = next(
-            (a for a in self.world.get_actors().filter('vehicle.*')
-             if a.attributes.get('role_name') == 'hero'),
+            (
+                a
+                for a in self.world.get_actors().filter("vehicle.*")
+                if a.attributes.get("role_name") == "hero"
+            ),
             None,
         )
         return self.hero
@@ -44,7 +47,7 @@ class GtLanePublisher(Node):
     def _timer_cb(self):
         msg = LaneState()
         msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = 'base_link'
+        msg.header.frame_id = "base_link"
 
         hero = self._find_hero()
         if hero is None:
@@ -57,7 +60,9 @@ class GtLanePublisher(Node):
         cos_y = math.cos(yaw)
         sin_y = math.sin(yaw)
 
-        wp = self.carla_map.get_waypoint(tf.location, project_to_road=True, lane_type=carla.LaneType.Driving)
+        wp = self.carla_map.get_waypoint(
+            tf.location, project_to_road=True, lane_type=carla.LaneType.Driving
+        )
         if wp is None:
             msg.valid = False
             self.pub.publish(msg)
@@ -99,7 +104,7 @@ class GtLanePublisher(Node):
         c2, c1, c0 = np.polyfit(np.array(xs), np.array(ys), 2)
 
         x_fa = 0.5 * self.wheelbase
-        e_fa = float(c0 + c1 * x_fa + c2 * (x_fa ** 2))
+        e_fa = float(c0 + c1 * x_fa + c2 * (x_fa**2))
         psi_e = float(math.atan(c1 + 2.0 * c2 * x_fa))
         kappa = float(2.0 * c2)
 
@@ -124,5 +129,5 @@ def main(args=None):
             rclpy.shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
