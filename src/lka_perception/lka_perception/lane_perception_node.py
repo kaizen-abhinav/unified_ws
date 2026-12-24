@@ -76,6 +76,9 @@ class LanePerceptionNode(Node):
             self.get_logger().error(f"Weights file not found at {weights_path}!")
 
         self.net.eval()
+        self.use_fp16 = self.device.type == "cuda"
+        if self.use_fp16:
+            self.net.half()
 
         self.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -211,7 +214,10 @@ class LanePerceptionNode(Node):
         bgr = np.ascontiguousarray(raw[:, :, :3])
 
         with torch.no_grad():
-            logits = self.net(self._preprocess(bgr))
+            inp = self._preprocess(bgr)
+            if self.use_fp16:
+                inp = inp.half()
+            logits = self.net(inp).float()
 
         lanes_uv = self._decode_lanes(logits)
         far_left_uv = lanes_uv[0]

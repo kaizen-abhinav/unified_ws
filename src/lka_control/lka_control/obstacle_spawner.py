@@ -6,6 +6,8 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 
+from lka_bringup.carla_port import detect_carla_port
+
 
 def _dot2d(vec_a, vec_b) -> float:
     return float(vec_a.x * vec_b.x + vec_a.y * vec_b.y)
@@ -14,14 +16,21 @@ def _dot2d(vec_a, vec_b) -> float:
 class ObstacleSpawnerNode(Node):
     def __init__(self):
         super().__init__("obstacle_spawner")
+        self.declare_parameter("host", "localhost")
+        self.declare_parameter("port", 0)
         self.declare_parameter("distance_m", 150.0)
         self.declare_parameter("blueprint", "vehicle.audi.a2")
 
+        host = self.get_parameter("host").get_parameter_value().string_value
+        port = detect_carla_port(
+            host=host,
+            preferred_port=self.get_parameter("port").get_parameter_value().integer_value,
+        )
         self.distance_m = self.get_parameter("distance_m").get_parameter_value().double_value
         self.bp_name = self.get_parameter("blueprint").get_parameter_value().string_value
 
         self.actor = None
-        self.client = carla.Client("localhost", 2000)
+        self.client = carla.Client(host, port)
         self.client.set_timeout(5.0)
         self.world = self.client.get_world()
         self.carla_map = self.world.get_map()

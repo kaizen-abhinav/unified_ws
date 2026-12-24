@@ -3,20 +3,27 @@ import carla
 import rclpy
 from rclpy.node import Node
 
+from lka_bringup.carla_port import detect_carla_port
+
 
 class SimTickerNode(Node):
     def __init__(self):
         super().__init__("sim_ticker")
         self.declare_parameter("host", "localhost")
-        self.declare_parameter("port", 2000)
+        self.declare_parameter("port", 0)
         self.declare_parameter("fixed_delta_seconds", 0.05)
         self.declare_parameter("town", "Town04")
 
         host = self.get_parameter("host").get_parameter_value().string_value
-        port = self.get_parameter("port").get_parameter_value().integer_value
+        req_port = self.get_parameter("port").get_parameter_value().integer_value
+        port = detect_carla_port(host=host, preferred_port=req_port)
         self.dt = self.get_parameter("fixed_delta_seconds").get_parameter_value().double_value
         target_town = self.get_parameter("town").get_parameter_value().string_value
 
+        self.get_logger().info(
+            f"Connecting to CARLA at {host}:{port} "
+            f"({'auto-detected' if req_port <= 0 else 'explicit'})"
+        )
         self.client = carla.Client(host, port)
         self.client.set_timeout(20.0)
         self.world = self.client.get_world()

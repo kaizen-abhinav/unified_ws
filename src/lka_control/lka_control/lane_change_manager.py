@@ -78,7 +78,12 @@ class LaneChangeManagerNode(Node):
         self.carla_map = None
         self.hero = None
         try:
-            client = carla.Client("localhost", 2000)
+            from lka_bringup.carla_port import detect_carla_port
+
+            host = self.declare_parameter("host", "localhost").get_parameter_value().string_value
+            req_port = self.declare_parameter("port", 0).get_parameter_value().integer_value
+            port = detect_carla_port(host=host, preferred_port=req_port)
+            client = carla.Client(host, port)
             client.set_timeout(2.0)
             self.world = client.get_world()
             self.carla_map = self.world.get_map()

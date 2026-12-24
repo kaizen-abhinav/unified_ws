@@ -12,6 +12,7 @@ import psutil
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray, Int32, String
 from lka_msgs.msg import AebCommand, LaneState
@@ -112,6 +113,7 @@ class BenchmarkLoggerNode(Node):
         self.aeb_times = deque(maxlen=100)
 
         self.cam_transport_ms = deque(maxlen=40)
+        self.latest_sim_s = 0.0
         self.det_infer_ms = 0.0
         self.det_fps = 0.0
         self.cte_m = 0.0
@@ -123,6 +125,7 @@ class BenchmarkLoggerNode(Node):
         self.ros_rss_mb = 0.0
 
         # Subscriptions
+        self.create_subscription(Clock, "/clock", self._on_clock, qos_profile_sensor_data)
         self.create_subscription(
             Image, "/carla/hero/rgb_front/image", self._on_img, qos_profile_sensor_data
         )
@@ -174,13 +177,18 @@ class BenchmarkLoggerNode(Node):
             f"| Cache=[{self.cache_topo}] -> {self.run_dir}"
         )
 
+    def _on_clock(self, msg: Clock):
+        self.latest_sim_s = msg.clock.sec + msg.clock.nanosec * 1e-9
+
     def _on_img(self, msg: Image):
         now_wall = time.monotonic()
         self.img_times.append(now_wall)
         stamp_sec = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        ros_now = self.get_clock().now().nanoseconds * 1e-9
-        if stamp_sec > 0.0 and ros_now >= stamp_sec:
-            self.cam_transport_ms.append((ros_now - stamp_sec) * 1000.0)
+        ref_now = self.latest_sim_s if self.latest_sim_s > 0.0 else (self.get_clock().now().nanoseconds * 1e-9)
+        if stamp_sec > 0.0 and ref_now >= stamp_sec:
+            diff_ms = (ref_now - stamp_sec) * 1000.0
+            if diff_ms <= 30000.0:
+                self.cam_transport_ms.append(diff_ms)
 
     def _on_lane(self, msg: LaneState):
         self.lane_times.append(time.monotonic())

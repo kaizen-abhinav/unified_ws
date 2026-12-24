@@ -284,7 +284,7 @@ class RTDetrDetectorNode(Node):
                     torch.cuda.empty_cache()
                     self.device = torch.device("cpu")
                     self.use_fp16 = False
-                    self.model = self.model.float().to(self.device)
+                    self.model = self.model.to(self.device).float()
                     pixel_values = inputs["pixel_values"].to(self.device)
                     with torch.no_grad():
                         outputs = self.model(pixel_values=pixel_values)

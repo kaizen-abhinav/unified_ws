@@ -3,6 +3,7 @@ import numpy as np
 import carla
 import rclpy
 from rclpy.node import Node
+from lka_bringup.carla_port import detect_carla_port
 from lka_msgs.msg import LaneState
 
 
@@ -10,12 +11,13 @@ class GtLanePublisher(Node):
     def __init__(self):
         super().__init__("gt_lane_publisher")
         self.declare_parameter("host", "localhost")
-        self.declare_parameter("port", 2000)
+        self.declare_parameter("port", 0)
         self.declare_parameter("wheelbase", 2.875)
         self.declare_parameter("lookahead_m", 16.0)
 
         host = self.get_parameter("host").get_parameter_value().string_value
-        port = self.get_parameter("port").get_parameter_value().integer_value
+        req_port = self.get_parameter("port").get_parameter_value().integer_value
+        port = detect_carla_port(host=host, preferred_port=req_port)
         self.wheelbase = self.get_parameter("wheelbase").get_parameter_value().double_value
         self.lookahead_m = self.get_parameter("lookahead_m").get_parameter_value().double_value
 
