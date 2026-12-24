@@ -329,8 +329,8 @@ class UrbanTrafficSpawnerNode(Node):
     ) -> int:
         if count <= 0 or not bps:
             return 0
-        spawned = 0
-        for i in range(count):
+        cmds = []
+        for _ in range(count):
             tf = self._pick_spaced(primary_pool, occupied_xy) or self._pick_spaced(
                 fallback_pool, occupied_xy
             )
@@ -342,14 +342,21 @@ class UrbanTrafficSpawnerNode(Node):
                     "color", self.rng.choice(bp.get_attribute("color").recommended_values)
                 )
             bp.set_attribute("role_name", f"npc_{vclass}")
-            actor = self.world.try_spawn_actor(bp, tf)
-            if actor is None:
-                continue
-            actor.set_autopilot(True, self.tm_port)
-            self._configure_actor_tm(actor, vclass, route_start + i)
-            self.vehicle_ids.append(actor.id)
-            spawned += 1
-        return spawned
+            cmds.append(
+                carla.command.SpawnActor(bp, tf).then(
+                    carla.command.SetAutopilot(carla.command.FutureActor, True, self.tm_port)
+                )
+            )
+        if not cmds:
+            return 0
+        responses = self.client.apply_batch_sync(cmds, False)
+        spawned_ids = [r.actor_id for r in responses if not r.error]
+        for i, aid in enumerate(spawned_ids):
+            actor = self.world.get_actor(aid)
+            if actor is not None:
+                self._configure_actor_tm(actor, vclass, route_start + i)
+            self.vehicle_ids.append(aid)
+        return len(spawned_ids)
 
     def _spawn_walkers(self, bp_lib, hero_tf: Optional[carla.Transform]) -> None:
         if self.num_walkers <= 0:
@@ -361,10 +368,10 @@ class UrbanTrafficSpawnerNode(Node):
 
         hero_xy = (hero_tf.location.x, hero_tf.location.y) if hero_tf is not None else None
         occupied_xy: List[Tuple[float, float]] = []
-        walkers = []
+        walker_cmds = []
 
         for _ in range(self.num_walkers * 6):
-            if len(walkers) >= self.num_walkers:
+            if len(walker_cmds) >= self.num_walkers:
                 break
             nav_loc = self.world.get_random_location_from_navigation()
             if nav_loc is None:
@@ -380,16 +387,28 @@ class UrbanTrafficSpawnerNode(Node):
             w_bp = self.rng.choice(walker_bps)
             if w_bp.has_attribute("is_invincible"):
                 w_bp.set_attribute("is_invincible", "false")
-            walker = self.world.try_spawn_actor(w_bp, carla.Transform(nav_loc))
-            if walker is not None:
-                occupied_xy.append(xy)
-                walkers.append(walker)
-                self.walker_ids.append(walker.id)
+            occupied_xy.append(xy)
+            walker_cmds.append(carla.command.SpawnActor(w_bp, carla.Transform(nav_loc)))
 
+        if not walker_cmds:
+            return
+        w_responses = self.client.apply_batch_sync(walker_cmds, False)
+        self.walker_ids.extend([r.actor_id for r in w_responses if not r.error])
+        ctrl_cmds = [
+            carla.command.SpawnActor(walker_ctrl_bp, carla.Transform(), r.actor_id)
+            for r in w_responses
+            if not r.error
+        ]
+        if not ctrl_cmds:
+            return
         self._wait_frames(1)
-        for walker in walkers:
-            ctrl = self.world.try_spawn_actor(walker_ctrl_bp, carla.Transform(), attach_to=walker)
-            if ctrl is None:
+        c_responses = self.client.apply_batch_sync(ctrl_cmds, False)
+        for wr, cr in zip([r for r in w_responses if not r.error], c_responses):
+            if cr.error:
+                continue
+            ctrl = self.world.get_actor(cr.actor_id)
+            walker = self.world.get_actor(wr.actor_id)
+            if ctrl is None or walker is None:
                 continue
             ctrl.start()
             w_loc = walker.get_location()
@@ -399,7 +418,7 @@ class UrbanTrafficSpawnerNode(Node):
                     ctrl.go_to_location(dest)
                     break
             ctrl.set_max_speed(self.rng.uniform(1.0, 1.4))
-            self.controller_ids.append(ctrl.id)
+            self.controller_ids.append(cr.actor_id)
 
     def _spawn_all(self) -> None:
         bp_lib = self.world.get_blueprint_library()

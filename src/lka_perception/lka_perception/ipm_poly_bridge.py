@@ -1,9 +1,10 @@
 import math
+import time
 import numpy as np
 
 
 class IpmPolynomialBridge:
-    """Projects near-field lane pixels (4.5-18 m) onto base_link with lane-change handover."""
+    """IPM projection + 4-state lane Kalman Filter [c0, c1, c2, c2_dot] with dropout recovery."""
 
     def __init__(
         self,
@@ -18,6 +19,7 @@ class IpmPolynomialBridge:
         half_lane_width_m: float = 1.75,
         wheelbase_m: float = 2.875,
         ema_alpha: float = 0.45,
+        max_coast_s: float = 0.50,
     ):
         self.img_w = img_w
         self.img_h = img_h
@@ -32,8 +34,22 @@ class IpmPolynomialBridge:
         self.min_x = min_x_m
         self.max_x = max_x_m
         self.half_lane_width = half_lane_width_m
+        self.lane_width_est = 2.0 * half_lane_width_m
         self.wheelbase = wheelbase_m
         self.ema_alpha = ema_alpha
+        self.max_coast_s = float(max_coast_s)
+
+        # 4-state KF on [c0, c1, c2, c2_dot]
+        self._x = None
+        self._P = np.eye(4, dtype=np.float64) * 0.5
+        self._H = np.array(
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            dtype=np.float64,
+        )
+        self._q_diag = np.array([0.02, 0.005, 0.0008, 0.001], dtype=np.float64)
+        self._r_diag = np.array([0.08, 0.03, 0.004], dtype=np.float64)
+        self._last_predict_t = None
+        self._last_valid_t = None
 
         self.smoothed_coeffs = None
         self.prev_left_y8 = None
@@ -41,11 +57,54 @@ class IpmPolynomialBridge:
         self.missed_frames = 0
 
     def notify_lane_switched(self, direction: float, lane_width: float = 3.50):
-        """Shifts internal state when UFLDv2 switches indices to the adjacent lane."""
+        """Shifts Kalman state when UFLDv2 switches indices to the adjacent lane."""
         self.prev_left_y8 = None
         self.prev_right_y8 = None
-        if self.smoothed_coeffs is not None:
-            self.smoothed_coeffs[0] += float(direction) * lane_width
+        shift = float(direction) * float(lane_width)
+        if self._x is not None:
+            self._x[0] += shift
+            self.smoothed_coeffs = self._x[:3].copy()
+        elif self.smoothed_coeffs is not None:
+            self.smoothed_coeffs[0] += shift
+
+    def _kf_predict(self, dt: float):
+        if self._x is None:
+            return
+        dt = float(np.clip(dt, 1e-3, 0.25))
+        F = np.array(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, dt],
+                [0.0, 0.0, 0.0, 0.90],
+            ],
+            dtype=np.float64,
+        )
+        Q = np.diag(self._q_diag * dt)
+        self._x = F @ self._x
+        self._P = F @ self._P @ F.T + Q
+
+    def _kf_update(self, z: np.ndarray, dt: float, single_line: bool, lane_changing: bool):
+        if self._x is None or self.smoothed_coeffs is None:
+            self._x = np.array([z[0], z[1], z[2], 0.0], dtype=np.float64)
+            self._P = np.diag([0.1, 0.05, 0.01, 0.01])
+        else:
+            self._kf_predict(dt)
+            if lane_changing:
+                R = np.diag(self._r_diag * 0.45)
+            elif single_line:
+                R = np.diag([self._r_diag[0] * 2.5, self._r_diag[1] * 2.5, self._r_diag[2] * 5.0])
+            else:
+                R = np.diag(self._r_diag)
+            y = z - (self._H @ self._x)
+            S = self._H @ self._P @ self._H.T + R
+            K = self._P @ self._H.T @ np.linalg.inv(S)
+            self._x = self._x + (K @ y)
+            I = np.eye(4, dtype=np.float64)
+            self._P = (I - K @ self._H) @ self._P
+
+        self._x[2] = float(np.clip(self._x[2], -0.025, 0.025))
+        self.smoothed_coeffs = self._x[:3].copy()
 
     def pixels_to_base_link(self, uv_points: np.ndarray, max_lat_m: float = 6.5) -> np.ndarray:
         if uv_points is None or len(uv_points) == 0:
@@ -93,7 +152,7 @@ class IpmPolynomialBridge:
         span = float(np.max(xs) - np.min(xs))
         if allow_quad and len(xs) >= 10 and span >= 9.0:
             c2, c1, c0 = np.polyfit(xs, ys, 2, w=weights)
-            c2 = float(np.clip(c2, -0.008, 0.008))
+            c2 = float(np.clip(c2, -0.015, 0.015))
             return np.array([c0, c1, c2], dtype=np.float64)
         c1, c0 = np.polyfit(xs, ys, 1, w=weights)
         return np.array([c0, c1, 0.0], dtype=np.float64)
@@ -107,41 +166,46 @@ class IpmPolynomialBridge:
     ):
         """Checks UFLDv2 outer channels (0 and 3) to see if valid left/right driving lanes exist."""
         y_center_10 = self._eval(center_coeffs, 10.0) if center_coeffs is not None else 0.0
+        half_w = 0.5 * self.lane_width_est
 
         left_valid = 0.0
-        left_offset = 3.50
+        left_offset = self.lane_width_est
         fl_xy = self.pixels_to_base_link(far_left_uv, max_lat_m=7.5)
         if len(fl_xy) >= 4:
             fl_c = self._fit_single_boundary(fl_xy, allow_quad=False)
-            # Far-left marking is ~1.5 lane widths (+5.25m) from ego; adjacent center is +3.5m
             sep = self._eval(fl_c, 10.0) - y_center_10
             if 3.8 <= sep <= 6.6:
                 left_valid = 1.0
-                left_offset = float(np.clip(sep - self.half_lane_width, 2.8, 4.2))
+                left_offset = float(np.clip(sep - half_w, 2.8, 4.2))
 
         right_valid = 0.0
-        right_offset = -3.50
+        right_offset = -self.lane_width_est
         fr_xy = self.pixels_to_base_link(far_right_uv, max_lat_m=7.5)
         if len(fr_xy) >= 4:
             fr_c = self._fit_single_boundary(fr_xy, allow_quad=False)
             sep = self._eval(fr_c, 10.0) - y_center_10
             if -6.6 <= sep <= -3.8:
                 right_valid = 1.0
-                right_offset = float(np.clip(sep + self.half_lane_width, -4.2, -2.8))
+                right_offset = float(np.clip(sep + half_w, -4.2, -2.8))
 
         return left_valid, left_offset, right_valid, right_offset
 
     def fit_centerline(
-        self, left_uv: np.ndarray, right_uv: np.ndarray, lane_changing: bool = False
+        self,
+        left_uv: np.ndarray,
+        right_uv: np.ndarray,
+        lane_changing: bool = False,
+        now_s: float | None = None,
     ):
+        t_now = time.monotonic() if now_s is None else float(now_s)
+        dt = 0.05 if self._last_predict_t is None else float(np.clip(t_now - self._last_predict_t, 1e-3, 0.25))
+        self._last_predict_t = t_now
+
         left_xy = self.pixels_to_base_link(left_uv)
         right_xy = self.pixels_to_base_link(right_uv)
 
-        has_left = len(left_xy) >= 4
-        has_right = len(right_xy) >= 4
-
-        l_coeffs = self._fit_single_boundary(left_xy, allow_quad=True) if has_left else None
-        r_coeffs = self._fit_single_boundary(right_xy, allow_quad=True) if has_right else None
+        l_coeffs = self._fit_single_boundary(left_xy, allow_quad=True) if len(left_xy) >= 4 else None
+        r_coeffs = self._fit_single_boundary(right_xy, allow_quad=True) if len(right_xy) >= 4 else None
 
         jump_thresh = 2.50 if lane_changing else 0.65
         if l_coeffs is not None and self.prev_left_y8 is not None:
@@ -151,9 +215,13 @@ class IpmPolynomialBridge:
             if abs(self._eval(r_coeffs, 8.0) - self.prev_right_y8) > jump_thresh:
                 r_coeffs = None
 
+        half_w = 0.5 * self.lane_width_est
+        single_line = False
+
         if l_coeffs is not None and r_coeffs is not None:
             lane_w = self._eval(l_coeffs, 8.0) - self._eval(r_coeffs, 8.0)
             if 2.8 <= lane_w <= 4.1:
+                self.lane_width_est = 0.90 * self.lane_width_est + 0.10 * float(lane_w)
                 raw_coeffs = 0.5 * (l_coeffs + r_coeffs)
                 self.prev_left_y8 = self._eval(l_coeffs, 8.0)
                 self.prev_right_y8 = self._eval(r_coeffs, 8.0)
@@ -163,37 +231,49 @@ class IpmPolynomialBridge:
                     if self.smoothed_coeffs is not None
                     else 0.0
                 )
-                left_c = np.array([l_coeffs[0] - self.half_lane_width, l_coeffs[1], l_coeffs[2]])
-                right_c = np.array([r_coeffs[0] + self.half_lane_width, r_coeffs[1], r_coeffs[2]])
+                left_c = np.array([l_coeffs[0] - half_w, l_coeffs[1], l_coeffs[2]])
+                right_c = np.array([r_coeffs[0] + half_w, r_coeffs[1], r_coeffs[2]])
                 if abs(self._eval(left_c, 8.0) - ref_y) <= abs(self._eval(right_c, 8.0) - ref_y):
                     raw_coeffs = left_c
                     self.prev_left_y8 = self._eval(l_coeffs, 8.0)
                 else:
                     raw_coeffs = right_c
                     self.prev_right_y8 = self._eval(r_coeffs, 8.0)
+                single_line = True
         elif l_coeffs is not None:
-            raw_coeffs = np.array(
-                [l_coeffs[0] - self.half_lane_width, l_coeffs[1], 0.0], dtype=np.float64
-            )
+            raw_coeffs = np.array([l_coeffs[0] - half_w, l_coeffs[1], l_coeffs[2]], dtype=np.float64)
             self.prev_left_y8 = self._eval(l_coeffs, 8.0)
+            single_line = True
         elif r_coeffs is not None:
-            raw_coeffs = np.array(
-                [r_coeffs[0] + self.half_lane_width, r_coeffs[1], 0.0], dtype=np.float64
-            )
+            raw_coeffs = np.array([r_coeffs[0] + half_w, r_coeffs[1], r_coeffs[2]], dtype=np.float64)
             self.prev_right_y8 = self._eval(r_coeffs, 8.0)
+            single_line = True
         else:
             self.missed_frames += 1
-            if self.smoothed_coeffs is not None and self.missed_frames <= 5:
+            if self._x is not None and self._last_valid_t is not None:
+                if (t_now - self._last_valid_t) <= self.max_coast_s:
+                    self._kf_predict(dt)
+                    self.smoothed_coeffs = self._x[:3].copy()
+                    return True, self.smoothed_coeffs
+            # Reset KF cleanly after prolonged dropout so re-acquisition snaps immediately
+            self._x = None
+            self.smoothed_coeffs = None
+            self.prev_left_y8 = None
+            self.prev_right_y8 = None
+            return False, None
+
+        # Reject implausible single-frame lateral jumps before updating the KF
+        if not lane_changing and self._x is not None and abs(float(raw_coeffs[0] - self._x[0])) > 1.25:
+            self.missed_frames += 1
+            if self._last_valid_t is not None and (t_now - self._last_valid_t) <= self.max_coast_s:
+                self._kf_predict(dt)
+                self.smoothed_coeffs = self._x[:3].copy()
                 return True, self.smoothed_coeffs
             return False, None
 
         self.missed_frames = 0
-        alpha = 0.65 if lane_changing else self.ema_alpha
-        if self.smoothed_coeffs is None:
-            self.smoothed_coeffs = raw_coeffs
-        else:
-            self.smoothed_coeffs = alpha * raw_coeffs + (1.0 - alpha) * self.smoothed_coeffs
-
+        self._last_valid_t = t_now
+        self._kf_update(raw_coeffs, dt, single_line=single_line, lane_changing=lane_changing)
         return True, self.smoothed_coeffs
 
     def compute_stanley_errors(

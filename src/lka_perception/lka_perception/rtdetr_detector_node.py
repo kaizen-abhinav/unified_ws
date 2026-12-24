@@ -1,13 +1,39 @@
+"""RF-DETR Small (512x512) ONNX/TensorRT detector with ByteTrack KF & TL majority voting.
+
+Keeps executable name `rtdetr_detector_node` and exact topic contracts so launch commands
+and downstream subscribers remain unchanged.
+"""
+
+from __future__ import annotations
+
+import math
+import os
 import time
+from collections import Counter, deque
+from typing import Deque, List, Tuple
+
 import cv2
 import numpy as np
-import torch
-from PIL import Image as PilImage
-from transformers import RTDetrForObjectDetection, RTDetrImageProcessor
 import rclpy
 from rclpy.node import Node
+from scipy.optimize import linear_sum_assignment
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray, Int32, String
+
+from lka_msgs.msg import LaneState
+from lka_perception.ort_runner import create_ort_runner
+
+# Verified COCO-91 class IDs from rfdetr.assets.coco_classes
+COCO91_TO_NAME = {
+    1: "person",
+    2: "bicycle",
+    3: "car",
+    4: "motorcycle",
+    6: "bus",
+    8: "truck",
+    10: "traffic light",
+    13: "stop sign",
+}
 
 CLASS_HEIGHT_M = {
     "person": 1.70,
@@ -32,14 +58,14 @@ CLASS_ID_MAP = {
 }
 
 CLASS_MIN_SCORE = {
-    "person": 0.68,
-    "bicycle": 0.60,
-    "car": 0.56,
-    "motorcycle": 0.60,
-    "bus": 0.64,
-    "truck": 0.64,
-    "traffic light": 0.48,
-    "stop sign": 0.65,
+    "person": 0.55,
+    "bicycle": 0.48,
+    "car": 0.48,
+    "motorcycle": 0.48,
+    "bus": 0.55,
+    "truck": 0.55,
+    "traffic light": 0.42,
+    "stop sign": 0.55,
 }
 
 # Traffic light state codes: 0=UNKNOWN/OFF, 1=GREEN, 2=YELLOW, 3=RED
@@ -56,7 +82,7 @@ def compute_iou(box_a, box_b) -> float:
     inter = (x2 - x1) * (y2 - y1)
     area_a = max(1.0, (box_a[2] - box_a[0]) * (box_a[3] - box_a[1]))
     area_b = max(1.0, (box_b[2] - box_b[0]) * (box_b[3] - box_b[1]))
-    return inter / (area_a + area_b - inter)
+    return float(inter / (area_a + area_b - inter))
 
 
 def classify_traffic_light_hsv(bgr_crop: np.ndarray) -> int:
@@ -69,7 +95,6 @@ def classify_traffic_light_hsv(bgr_crop: np.ndarray) -> int:
     pad_y = max(1, int(0.06 * h))
     roi = bgr_crop[pad_y : max(pad_y + 3, h - pad_y), pad_x : max(pad_x + 3, w - pad_x)]
 
-    # Upscale tiny distant crops so the bloom ring around the bulb center has enough pixels
     if roi.shape[0] < 36:
         scale = 36.0 / roi.shape[0]
         roi = cv2.resize(
@@ -77,11 +102,10 @@ def classify_traffic_light_hsv(bgr_crop: np.ndarray) -> int:
         )
 
     lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
-    L = lab[:, :, 0]  # Lightness [0..255]
-    a = lab[:, :, 1] - 128.0  # Green (-128) <---> Red (+127)
-    b = lab[:, :, 2] - 128.0  # Blue  (-128) <---> Yellow (+127)
+    L = lab[:, :, 0]
+    a = lab[:, :, 1] - 128.0
+    b = lab[:, :, 2] - 128.0
 
-    # Emissive CARLA bulbs clip to white at center (high L) with colored bloom (high |a|/+b)
     bright_mask = L >= np.percentile(L, 72)
     chroma_mask = (np.abs(a) > 8.0) | (b > 10.0)
     active_mask = bright_mask & chroma_mask
@@ -92,168 +116,230 @@ def classify_traffic_light_hsv(bgr_crop: np.ndarray) -> int:
 
     rh, rw = roi.shape[:2]
     if rh >= rw:
-        # Vertical housing: Top = Red, Middle = Yellow, Bottom = Green
-        y_norm = np.linspace(0.0, 1.0, rh)[:, None]
-        w_red_pos = np.where(y_norm < 0.42, 1.45, 0.55)
-        w_yel_pos = np.where((y_norm >= 0.28) & (y_norm <= 0.72), 1.45, 0.55)
-        w_grn_pos = np.where(y_norm > 0.55, 1.45, 0.55)
+        axis = np.linspace(0.0, 1.0, rh)[:, None]
     else:
-        # Horizontal housing: Left = Red, Middle = Yellow, Right = Green
-        x_norm = np.linspace(0.0, 1.0, rw)[None, :]
-        w_red_pos = np.where(x_norm < 0.42, 1.45, 0.55)
-        w_yel_pos = np.where((x_norm >= 0.28) & (x_norm <= 0.72), 1.45, 0.55)
-        w_grn_pos = np.where(x_norm > 0.55, 1.45, 0.55)
+        axis = np.linspace(0.0, 1.0, rw)[None, :]
+
+    w_red_pos = np.where(axis < 0.42, 1.45, 0.55)
+    w_yel_pos = np.where((axis >= 0.28) & (axis <= 0.72), 1.45, 0.55)
+    w_grn_pos = np.where(axis > 0.55, 1.45, 0.55)
 
     weight = (L / 255.0) * active_mask.astype(np.float32)
-
-    # CIE-LAB opponent color evidence:
-    # Red: strong +a* with moderate +b*
     red_ev = np.maximum(0.0, a - 4.0) * (1.0 + 0.015 * np.maximum(0.0, b))
-    # Yellow/Amber: high +b* with balanced/mild +a*
     yel_ev = np.maximum(0.0, b - 8.0) * np.exp(-((a - 6.0) ** 2) / 320.0)
-    # Green/Cyan-Green: negative a* (CARLA green LEDs lean slightly cyan-green in LAB)
     grn_ev = np.maximum(0.0, -a - 3.0)
 
-    red_score = float(np.sum(red_ev * weight * w_red_pos))
-    yel_score = float(np.sum(yel_ev * weight * w_yel_pos))
-    grn_score = float(np.sum(grn_ev * weight * w_grn_pos))
-
-    scores = {3: red_score, 2: yel_score, 1: grn_score}
+    scores = {
+        3: float(np.sum(red_ev * weight * w_red_pos)),
+        2: float(np.sum(yel_ev * weight * w_yel_pos)),
+        1: float(np.sum(grn_ev * weight * w_grn_pos)),
+    }
     best_state = max(scores, key=scores.get)
-    if scores[best_state] < 2.0:
-        return 0
-    return best_state
+    return best_state if scores[best_state] >= 2.0 else 0
 
 
-class TrackedObject:
-    def __init__(
-        self,
-        track_id: int,
-        box: np.ndarray,
-        cls_name: str,
-        score: float,
-        dist: float,
-        tl_state: int = 0,
-    ):
+class KalmanBoxTrack:
+    """8-state constant-velocity KF [cx, cy, w, h, vx, vy, vw, vh] with TL vote window."""
+
+    def __init__(self, track_id: int, box: np.ndarray, cls_name: str, score: float, dist: float, tl_state: int = 0):
         self.id = track_id
-        self.box = box.astype(np.float32)
-        self.vel = np.zeros(4, dtype=np.float32)
         self.cls_name = cls_name
-        self.score = score
-        self.dist = dist
-        self.tl_state = tl_state
+        self.score = float(score)
+        self.dist = float(dist)
         self.hits = 1
         self.missed = 0
+        self.tl_history: Deque[int] = deque(maxlen=5)
+        if cls_name == "traffic light":
+            self.tl_history.append(int(tl_state))
 
-    def predict(self):
-        self.box = self.box + self.vel
+        cx, cy, w, h = self._xyxy_to_cxcywh(box)
+        self.x = np.array([cx, cy, w, h, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        self.P = np.diag([10.0, 10.0, 10.0, 10.0, 100.0, 100.0, 50.0, 50.0])
+
+    @staticmethod
+    def _xyxy_to_cxcywh(b) -> Tuple[float, float, float, float]:
+        x1, y1, x2, y2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+        return 0.5 * (x1 + x2), 0.5 * (y1 + y2), max(2.0, x2 - x1), max(2.0, y2 - y1)
+
+    @property
+    def box(self) -> np.ndarray:
+        cx, cy, w, h = self.x[:4]
+        w = max(2.0, float(w))
+        h = max(2.0, float(h))
+        return np.array([cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h], dtype=np.float32)
+
+    @property
+    def tl_state(self) -> int:
+        if not self.tl_history:
+            return 0
+        non_zero = [c for c in self.tl_history if c != 0]
+        if not non_zero:
+            return 0
+        winner, cnt = Counter(non_zero).most_common(1)[0]
+        # Majority consensus (3/5 or >= 60%) kills single-frame flicker
+        return int(winner) if (cnt / len(self.tl_history)) >= 0.60 else 0
+
+    def predict(self, dt: float = 0.05) -> None:
+        dt = float(np.clip(dt, 1e-3, 0.25))
+        F = np.eye(8, dtype=np.float64)
+        for i in range(4):
+            F[i, i + 4] = dt
+        Q = np.diag([2.0, 2.0, 2.0, 2.0, 12.0, 12.0, 6.0, 6.0]) * dt
+        self.x = F @ self.x
+        self.P = F @ self.P @ F.T + Q
         self.missed += 1
 
-    def update(
-        self, new_box: np.ndarray, score: float, dist: float, tl_state: int, alpha: float = 0.65
-    ):
-        new_vel = new_box - self.box
-        self.vel = 0.5 * self.vel + 0.5 * new_vel
-        self.box = alpha * new_box + (1.0 - alpha) * self.box
-        self.score = 0.7 * score + 0.3 * self.score
-        self.dist = 0.7 * dist + 0.3 * self.dist
-        if tl_state != 0:
-            self.tl_state = tl_state
+    def update(self, new_box: np.ndarray, score: float, dist: float, tl_state: int) -> None:
+        z = np.array(self._xyxy_to_cxcywh(new_box), dtype=np.float64)
+        H = np.zeros((4, 8), dtype=np.float64)
+        H[:4, :4] = np.eye(4, dtype=np.float64)
+        R = np.diag([4.0, 4.0, 6.0, 6.0])
+        y = z - H @ self.x
+        S = H @ self.P @ H.T + R
+        K = self.P @ H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ y
+        self.P = (np.eye(8) - K @ H) @ self.P
+
+        self.score = 0.7 * float(score) + 0.3 * self.score
+        self.dist = 0.65 * float(dist) + 0.35 * self.dist
+        if self.cls_name == "traffic light":
+            self.tl_history.append(int(tl_state))
         self.hits += 1
         self.missed = 0
 
 
+def _associate_iou(
+    tracks: List[KalmanBoxTrack], detections: list, min_iou: float
+) -> Tuple[List[Tuple[int, int]], List[int], List[int]]:
+    if not tracks or not detections:
+        return [], list(range(len(tracks))), list(range(len(detections)))
+    cost = np.ones((len(tracks), len(detections)), dtype=np.float64)
+    for ti, tr in enumerate(tracks):
+        tbox = tr.box
+        for di, det in enumerate(detections):
+            if tr.cls_name != det[1]:
+                continue
+            iou = compute_iou(tbox, det[0])
+            if iou >= min_iou:
+                cost[ti, di] = 1.0 - iou
+    row_ind, col_ind = linear_sum_assignment(cost)
+    matches, matched_t, matched_d = [], set(), set()
+    for r, c in zip(row_ind, col_ind):
+        if cost[r, c] <= (1.0 - min_iou):
+            matches.append((int(r), int(c)))
+            matched_t.add(int(r))
+            matched_d.add(int(c))
+    unm_t = [i for i in range(len(tracks)) if i not in matched_t]
+    unm_d = [i for i in range(len(detections)) if i not in matched_d]
+    return matches, unm_t, unm_d
+
+
 class RTDetrDetectorNode(Node):
-    """RT-DETR-R101 detector with signboard filter, IoU tracker, and HSV traffic-light logic."""
+    """RF-DETR Small (512x512) ONNX/TRT detector with ByteTrack KF & TL voting."""
 
     def __init__(self):
         super().__init__("rtdetr_detector_node")
-        self.declare_parameter("model_id", "PekingU/rtdetr_r101vd")
+        default_onnx = os.path.expanduser("~/lka_ws/models/rfdetr_small.onnx")
+        self.declare_parameter("onnx_path", default_onnx)
         self.declare_parameter("image_topic", "/carla/hero/rgb_front/image")
-        self.declare_parameter("base_thresh", 0.52)
+        self.declare_parameter("base_thresh", 0.42)
+        self.declare_parameter("low_thresh", 0.20)
         self.declare_parameter("fov_deg", 90.0)
+        self.declare_parameter("cam_x_offset", 1.6)
 
-        model_id = self.get_parameter("model_id").get_parameter_value().string_value
+        onnx_path = self.get_parameter("onnx_path").get_parameter_value().string_value
         image_topic = self.get_parameter("image_topic").get_parameter_value().string_value
         self.base_thresh = self.get_parameter("base_thresh").get_parameter_value().double_value
+        self.low_thresh = self.get_parameter("low_thresh").get_parameter_value().double_value
         fov_deg = self.get_parameter("fov_deg").get_parameter_value().double_value
+        self.cam_x = self.get_parameter("cam_x_offset").get_parameter_value().double_value
 
-        self.fy = 1280.0 / (2.0 * np.tan(np.radians(fov_deg) / 2.0))
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.use_fp16 = self.device.type == "cuda"
-        if self.device.type == "cuda":
-            try:
-                torch.cuda.set_per_process_memory_fraction(0.36, self.device)
-            except Exception:
-                pass
+        self.fx = 1280.0 / (2.0 * math.tan(math.radians(fov_deg) / 2.0))
+        self.fy = self.fx
+        self.cx = 640.0
+        self.input_size = 512
+        self.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-        self.get_logger().info(f"Loading RT-DETR Transformer ({model_id}) on {self.device}...")
-        self.processor = RTDetrImageProcessor.from_pretrained(
-            model_id, size={"height": 480, "width": 480}
+        self.runner = create_ort_runner(
+            onnx_path=onnx_path,
+            gpu_mem_limit_mb=640,
+            enable_trt=True,
+            trt_cache_dir="~/lka_ws/models/trt_cache",
         )
-        try:
-            if self.use_fp16:
-                self.model = RTDetrForObjectDetection.from_pretrained(
-                    model_id, torch_dtype=torch.float16
-                ).to(self.device)
-            else:
-                self.model = RTDetrForObjectDetection.from_pretrained(model_id).to(self.device)
-        except RuntimeError as exc:
-            self.get_logger().warn(f"CUDA VRAM tight ({exc}); falling back to CPU for RT-DETR")
-            torch.cuda.empty_cache()
-            self.device = torch.device("cpu")
-            self.use_fp16 = False
-            self.model = RTDetrForObjectDetection.from_pretrained(model_id).to(self.device)
-        self.model.eval()
-        self.id2label = self.model.config.id2label
+        if len(self.runner.input_shapes[0]) == 4 and isinstance(self.runner.input_shapes[0][2], int):
+            self.input_size = int(self.runner.input_shapes[0][2])
 
-        self.tracks = []
+        self.lane_valid = False
+        self.lane_coeffs = (0.0, 0.0, 0.0)
+        self.tracks: List[KalmanBoxTrack] = []
         self.next_track_id = 1
+        self._last_t = time.monotonic()
         self._busy = False
         self._inf_ms = 0.0
 
-        # Flat array: [x1, y1, x2, y2, class_id, score, est_dist_m, track_id, tl_state] * N
         self.det_pub = self.create_publisher(Float32MultiArray, "/lka/detected_objects", 10)
         self.tl_pub = self.create_publisher(Int32, "/lka/vision_tl_state", 10)
         self.labels_pub = self.create_publisher(String, "/lka/detected_labels", 10)
+        self.create_subscription(LaneState, "/lka/lane_state", self._lane_cb, 1)
         self.create_subscription(Image, image_topic, self._image_cb, 1)
         self.get_logger().info(
-            f"RT-DETR-R101 + HSV Traffic Light Classifier active on {image_topic}"
+            f"RF-DETR Small ({self.input_size}x{self.input_size}) active on {self.runner.provider}"
         )
 
-    def _update_tracks(self, detections):
+    def _lane_cb(self, msg: LaneState):
+        self.lane_valid = bool(msg.valid)
+        if msg.valid and len(msg.poly_coeffs) >= 3:
+            self.lane_coeffs = (
+                float(msg.poly_coeffs[0]),
+                float(msg.poly_coeffs[1]),
+                float(msg.poly_coeffs[2]),
+            )
+
+    def _preprocess(self, bgr: np.ndarray) -> np.ndarray:
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(rgb, (self.input_size, self.input_size), interpolation=cv2.INTER_LINEAR)
+        norm = (resized.astype(np.float32) / 255.0 - self.mean) / self.std
+        return np.ascontiguousarray(norm.transpose(2, 0, 1)[None, ...], dtype=np.float32)
+
+    def _update_tracks(self, high_dets: list, low_dets: list, dt: float) -> None:
         for tr in self.tracks:
-            tr.predict()
+            tr.predict(dt)
 
-        matched_tracks = set()
-        matched_dets = set()
+        # ByteTrack stage 1: high-score detections
+        matches_hi, unm_t, unm_hi = _associate_iou(self.tracks, high_dets, min_iou=0.25)
+        for ti, di in matches_hi:
+            box, _, score, dist, tl_state = high_dets[di]
+            self.tracks[ti].update(box, score, dist, tl_state)
 
-        pairs = []
-        for t_idx, tr in enumerate(self.tracks):
-            for d_idx, det in enumerate(detections):
-                if tr.cls_name != det[1]:
-                    continue
-                iou = compute_iou(tr.box, det[0])
-                if iou >= 0.28:
-                    pairs.append((iou, t_idx, d_idx))
+        # ByteTrack stage 2: match remaining tracks to low-score detections
+        rem_tracks = [self.tracks[i] for i in unm_t]
+        matches_lo, _, _ = _associate_iou(rem_tracks, low_dets, min_iou=0.15)
+        for rti, di in matches_lo:
+            box, _, score, dist, tl_state = low_dets[di]
+            rem_tracks[rti].update(box, score, dist, tl_state)
 
-        pairs.sort(key=lambda x: x[0], reverse=True)
-        for _, t_idx, d_idx in pairs:
-            if t_idx in matched_tracks or d_idx in matched_dets:
-                continue
-            matched_tracks.add(t_idx)
-            matched_dets.add(d_idx)
-            box, _, score, dist, tl_state = detections[d_idx]
-            self.tracks[t_idx].update(box, score, dist, tl_state)
+        # Only spawn new tracks from high-score detections
+        for di in unm_hi:
+            box, cls_name, score, dist, tl_state = high_dets[di]
+            self.tracks.append(KalmanBoxTrack(self.next_track_id, box, cls_name, score, dist, tl_state))
+            self.next_track_id += 1
 
-        for d_idx, (box, cls_name, score, dist, tl_state) in enumerate(detections):
-            if d_idx not in matched_dets:
-                self.tracks.append(
-                    TrackedObject(self.next_track_id, box, cls_name, score, dist, tl_state)
-                )
-                self.next_track_id += 1
+        self.tracks = [tr for tr in self.tracks if tr.missed <= 6]
 
-        self.tracks = [tr for tr in self.tracks if tr.missed <= 4]
+    def _is_relevant_tl(self, box: np.ndarray, dist: float) -> bool:
+        if not (3.0 <= dist <= 45.0):
+            return False
+        u_c = 0.5 * float(box[0] + box[2])
+        az = math.atan2(-(u_c - self.cx), self.fx)
+        x_base = self.cam_x + dist * math.cos(az)
+        y_base = dist * math.sin(az)
+        if self.lane_valid:
+            c0, c1, c2 = self.lane_coeffs
+            y_lane = c0 + c1 * x_base + c2 * (x_base**2)
+        else:
+            y_lane = 0.0
+        return abs(y_base - y_lane) <= 4.5
 
     def _image_cb(self, msg: Image):
         if self._busy:
@@ -261,54 +347,38 @@ class RTDetrDetectorNode(Node):
         self._busy = True
         try:
             t0 = time.perf_counter()
+            now = time.monotonic()
+            dt = max(1e-3, min(0.25, now - self._last_t))
+            self._last_t = now
+
             channels = 4 if msg.encoding == "bgra8" else 3
             raw = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, channels))
             bgr = np.ascontiguousarray(raw[:, :, :3])
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            pil_img = PilImage.fromarray(rgb)
 
-            inputs = self.processor(images=pil_img, return_tensors="pt")
-            pixel_values = inputs["pixel_values"].to(self.device)
-            if self.use_fp16:
-                pixel_values = pixel_values.half()
+            outputs = self.runner.run_single(self._preprocess(bgr))
+            # RF-DETR exports: [dets (1,300,4) cxcywh norm, labels (1,300,91) raw logits]
+            dets_norm = outputs[0][0]
+            logits = outputs[1][0]
+            probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -20.0, 20.0)))
+            cls_ids = np.argmax(probs, axis=-1)
+            scores = np.max(probs, axis=-1)
 
-            try:
-                with torch.no_grad():
-                    outputs = self.model(pixel_values=pixel_values)
-            except RuntimeError as exc:
-                if "out of memory" in str(exc).lower() and self.device.type == "cuda":
-                    self.get_logger().warn(
-                        "CUDA activation OOM during forward pass -> migrating RT-DETR to CPU"
-                    )
-                    del pixel_values
-                    torch.cuda.empty_cache()
-                    self.device = torch.device("cpu")
-                    self.use_fp16 = False
-                    self.model = self.model.to(self.device).float()
-                    pixel_values = inputs["pixel_values"].to(self.device)
-                    with torch.no_grad():
-                        outputs = self.model(pixel_values=pixel_values)
-                else:
-                    raise
+            img_w, img_h = float(msg.width), float(msg.height)
+            high_dets, low_dets = [], []
 
-            target_sizes = torch.tensor([(msg.height, msg.width)], device=self.device)
-            results = self.processor.post_process_object_detection(
-                outputs, target_sizes=target_sizes, threshold=self.base_thresh
-            )[0]
-
-            detections = []
-            for box, score, cls_idx in zip(
-                results["boxes"].cpu().numpy(),
-                results["scores"].cpu().numpy(),
-                results["labels"].cpu().numpy(),
-            ):
-                cls_name = self.id2label.get(int(cls_idx), "").lower()
-                if cls_name not in CLASS_MIN_SCORE:
+            for box_n, cls_idx, score_raw in zip(dets_norm, cls_ids, scores):
+                score = float(score_raw)
+                if score < self.low_thresh:
                     continue
-                if float(score) < CLASS_MIN_SCORE[cls_name]:
+                cls_name = COCO91_TO_NAME.get(int(cls_idx))
+                if cls_name is None:
                     continue
 
-                x1, y1, x2, y2 = [float(v) for v in box]
+                cx_n, cy_n, bw_n, bh_n = [float(v) for v in box_n]
+                x1 = (cx_n - 0.5 * bw_n) * img_w
+                y1 = (cy_n - 0.5 * bh_n) * img_h
+                x2 = (cx_n + 0.5 * bw_n) * img_w
+                y2 = (cy_n + 0.5 * bh_n) * img_h
                 bw, bh = x2 - x1, y2 - y1
                 if bw < 7.0 or bh < 12.0:
                     continue
@@ -316,65 +386,52 @@ class RTDetrDetectorNode(Node):
                 tl_state = 0
                 if cls_name == "person" and (bh / max(1.0, bw)) < 1.15:
                     continue
-                elif cls_name == "traffic light":
-                    # Reject wide horizontal signboards (bw/bh > 0.85) & ground-level props
-                    aspect = bw / max(1.0, bh)
-                    if aspect > 0.85 or y2 > (0.62 * msg.height):
+                if cls_name == "traffic light":
+                    if (bw / max(1.0, bh)) > 0.85 or y2 > (0.62 * img_h):
                         continue
                     ix1, iy1 = max(0, int(x1)), max(0, int(y1))
                     ix2, iy2 = min(msg.width, int(x2)), min(msg.height, int(y2))
                     tl_state = classify_traffic_light_hsv(bgr[iy1:iy2, ix1:ix2])
-                    # Reject unlit street signs that have zero emissive red/yellow/green bulb glow
-                    if tl_state == 0 and float(score) < 0.82:
+                    if tl_state == 0 and score < 0.78:
                         continue
 
                 h_prior = CLASS_HEIGHT_M[cls_name]
                 est_dist = float(np.clip((self.fy * h_prior) / bh, 1.5, 90.0))
-                detections.append(
-                    (
-                        np.array([x1, y1, x2, y2], dtype=np.float32),
-                        cls_name,
-                        float(score),
-                        est_dist,
-                        tl_state,
-                    )
+                det_tuple = (
+                    np.array([x1, y1, x2, y2], dtype=np.float32),
+                    cls_name,
+                    score,
+                    est_dist,
+                    tl_state,
                 )
+                min_hi = max(self.base_thresh, CLASS_MIN_SCORE[cls_name])
+                if score >= min_hi:
+                    high_dets.append(det_tuple)
+                else:
+                    low_dets.append(det_tuple)
 
-            self._update_tracks(detections)
+            self._update_tracks(high_dets, low_dets, dt)
 
             flat_data = []
             label_tokens = []
             dominant_tl_state = 0
-            best_tl_score = 0.0
+            best_tl_dist = 999.0
 
             for tr in self.tracks:
-                if (
-                    tr.hits < 2
-                    and tr.score < 0.72
-                    and not (tr.cls_name == "traffic light" and tr.tl_state != 0)
-                ):
+                if tr.hits < 2 and tr.score < 0.72:
                     continue
                 x1, y1, x2, y2 = [float(v) for v in tr.box]
                 cls_num = CLASS_ID_MAP[tr.cls_name]
+                voted_tl = tr.tl_state
                 flat_data.extend(
-                    [
-                        x1,
-                        y1,
-                        x2,
-                        y2,
-                        cls_num,
-                        float(tr.score),
-                        float(tr.dist),
-                        float(tr.id),
-                        float(tr.tl_state),
-                    ]
+                    [x1, y1, x2, y2, cls_num, float(tr.score), float(tr.dist), float(tr.id), float(voted_tl)]
                 )
                 if tr.cls_name == "traffic light":
-                    st_name = TL_STATE_NAMES.get(tr.tl_state, "OFF")
+                    st_name = TL_STATE_NAMES.get(voted_tl, "OFF")
                     label_tokens.append(f"LIGHT[{st_name}]#{tr.id}:{tr.score:.2f}@{tr.dist:.1f}m")
-                    if tr.tl_state != 0 and tr.score > best_tl_score:
-                        best_tl_score = tr.score
-                        dominant_tl_state = tr.tl_state
+                    if voted_tl != 0 and self._is_relevant_tl(tr.box, tr.dist) and tr.dist < best_tl_dist:
+                        best_tl_dist = tr.dist
+                        dominant_tl_state = voted_tl
                 else:
                     label_tokens.append(f"{tr.cls_name}#{tr.id}:{tr.score:.2f}@{tr.dist:.1f}m")
 

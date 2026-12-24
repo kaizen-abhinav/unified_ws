@@ -1,28 +1,26 @@
 import os
+import time
 import cv2
 import numpy as np
-import torch
-import torch.nn.functional as F
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray, String
 from lka_msgs.msg import LaneState, AebCommand
-from lka_perception.ufld_resnet34 import UFLDResNet34
 from lka_perception.ipm_poly_bridge import IpmPolynomialBridge
+from lka_perception.ort_runner import create_ort_runner
 
 AEB_STATE_NAMES = {0: "NORMAL", 1: "PRE_BRAKE", 2: "FULL_AEB", 3: "HOLD"}
 
-# Distinct BGR color palette per semantic class
 ID_TO_CLASS = {
-    1: ("PED", (0, 200, 255)),  # Amber-Gold
-    2: ("BIKE", (255, 190, 0)),  # Sky Cyan
-    3: ("CAR", (60, 220, 80)),  # Emerald Green
-    4: ("MOTO", (255, 120, 40)),  # Cobalt Blue
-    5: ("BUS", (220, 70, 220)),  # Magenta
-    6: ("TRUCK", (0, 130, 255)),  # Deep Orange
-    7: ("LIGHT", (200, 200, 200)),  # Overridden dynamically by HSV state below
-    8: ("STOP", (40, 40, 240)),  # Crimson Red
+    1: ("PED", (0, 200, 255)),
+    2: ("BIKE", (255, 190, 0)),
+    3: ("CAR", (60, 220, 80)),
+    4: ("MOTO", (255, 120, 40)),
+    5: ("BUS", (220, 70, 220)),
+    6: ("TRUCK", (0, 130, 255)),
+    7: ("LIGHT", (200, 200, 200)),
+    8: ("STOP", (40, 40, 240)),
 }
 
 TL_STATE_STYLE = {
@@ -33,17 +31,25 @@ TL_STATE_STYLE = {
 }
 
 
+def _softmax_axis0(x: np.ndarray) -> np.ndarray:
+    shifted = x - np.max(x, axis=0, keepdims=True)
+    exp = np.exp(shifted)
+    return exp / np.maximum(np.sum(exp, axis=0, keepdims=True), 1e-8)
+
+
 class LanePerceptionNode(Node):
+    """UFLDv2 ResNet-34 lane detector on ONNX Runtime / TensorRT FP16 (zero PyTorch runtime)."""
+
     def __init__(self):
         super().__init__("lane_perception_node")
-        default_weights = os.path.expanduser("~/lka_ws/models/UFLD-SO_ResNet34.pth")
-        self.declare_parameter("weights_path", default_weights)
+        default_onnx = os.path.expanduser("~/lka_ws/models/ufld_r34.onnx")
+        self.declare_parameter("onnx_path", default_onnx)
         self.declare_parameter("image_topic", "/carla/hero/rgb_front/image")
         self.declare_parameter("ema_alpha", 0.45)
         self.declare_parameter("half_lane_width_m", 1.75)
         self.declare_parameter("corridor_half_width_m", 1.00)
 
-        weights_path = self.get_parameter("weights_path").get_parameter_value().string_value
+        onnx_path = self.get_parameter("onnx_path").get_parameter_value().string_value
         image_topic = self.get_parameter("image_topic").get_parameter_value().string_value
         ema_alpha = self.get_parameter("ema_alpha").get_parameter_value().double_value
         half_width = self.get_parameter("half_lane_width_m").get_parameter_value().double_value
@@ -51,37 +57,23 @@ class LanePerceptionNode(Node):
             self.get_parameter("corridor_half_width_m").get_parameter_value().double_value
         )
 
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.input_h = 288
         self.input_w = 800
         self.griding_num = 100
         self.num_rows = 56
         self.row_anchors_720 = np.linspace(160.0, 710.0, self.num_rows)
-
-        self.net = UFLDResNet34(
-            griding_num=self.griding_num,
-            num_rows=self.num_rows,
-            num_lanes=4,
-            input_h=self.input_h,
-            input_w=self.input_w,
-        ).to(self.device)
-
-        if os.path.isfile(weights_path):
-            missing, unexpected = self.net.load_carlane_weights(weights_path, self.device)
-            self.get_logger().info(
-                f"Loaded CARLANE ResNet-34 weights on {self.device} "
-                f"(missing={len(missing)}, unexpected={len(unexpected)})"
-            )
-        else:
-            self.get_logger().error(f"Weights file not found at {weights_path}!")
-
-        self.net.eval()
-        self.use_fp16 = self.device.type == "cuda"
-        if self.use_fp16:
-            self.net.half()
-
         self.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+        self.runner = create_ort_runner(
+            onnx_path=onnx_path,
+            gpu_mem_limit_mb=512,
+            enable_trt=True,
+            trt_cache_dir="~/lka_ws/models/trt_cache",
+        )
+        self.get_logger().info(
+            f"UFLDv2 ONNX loaded ({self.runner.provider}): {self.runner.onnx_path}"
+        )
 
         self.bridge = IpmPolynomialBridge(
             img_w=1280,
@@ -124,14 +116,14 @@ class LanePerceptionNode(Node):
         self.create_subscription(String, "/lka/lane_change_status", self._lc_status_cb, 10)
         self.create_subscription(Float32MultiArray, "/lka/detected_objects", self._det_cb, 1)
         self.create_subscription(Float32MultiArray, "/lka/junction_guidance", self._junc_cb, 10)
-        self.create_subscription(String, "/lka/junction_status", self._junc_st_cb, 10)
+        self.create_subscription(String, "/lka/junction_status", self._junc_status_cb, 10)
         self.get_logger().info(f"LanePerceptionNode subscribed to {image_topic}")
 
     def _junc_cb(self, msg: Float32MultiArray):
         if len(msg.data) >= 8:
-            self.junc_guidance = [float(v) for v in msg.data[:8]]
+            self.junc_guidance = [float(x) for x in msg.data[:8]]
 
-    def _junc_st_cb(self, msg: String):
+    def _junc_status_cb(self, msg: String):
         self.junc_status = msg.data
 
     def _det_cb(self, msg: Float32MultiArray):
@@ -158,25 +150,23 @@ class LanePerceptionNode(Node):
             seq = int(round(msg.data[6]))
             if seq != self.lc_switch_seq:
                 self.lc_switch_seq = seq
-                self.bridge.smoothed_coeffs = None
-                self.bridge.prev_left_y8 = None
-                self.bridge.prev_right_y8 = None
+                self.bridge.notify_lane_switched(self.lc_dir, self.bridge.lane_width_est)
             self.lc_fallback_cte = float(msg.data[7])
             self.lc_fallback_psi = float(msg.data[8])
 
     def _lc_status_cb(self, msg: String):
         self.lc_status_text = msg.data
 
-    def _preprocess(self, bgr: np.ndarray) -> torch.Tensor:
+    def _preprocess(self, bgr: np.ndarray) -> np.ndarray:
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         resized = cv2.resize(rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
         norm = (resized.astype(np.float32) / 255.0 - self.mean) / self.std
-        return torch.from_numpy(norm.transpose(2, 0, 1)).unsqueeze(0).to(self.device)
+        return np.ascontiguousarray(norm.transpose(2, 0, 1)[None, ...], dtype=np.float32)
 
-    def _decode_lanes(self, logits: torch.Tensor):
-        out = logits[0].cpu().numpy().copy()
-        prob = F.softmax(torch.from_numpy(out[:-1, :, :]), dim=0).numpy()
-        idx = np.arange(self.griding_num)[:, None, None] + 1.0
+    def _decode_lanes(self, out_logits: np.ndarray):
+        out = out_logits[0] if out_logits.ndim == 4 else out_logits
+        prob = _softmax_axis0(out[:-1, :, :])
+        idx = np.arange(self.griding_num, dtype=np.float32)[:, None, None] + 1.0
         loc = np.sum(prob * idx, axis=0)
         argmax = np.argmax(out, axis=0)
 
@@ -189,8 +179,8 @@ class LanePerceptionNode(Node):
             if np.sum(argmax[:, lane_i] != self.griding_num) > 4:
                 for row_i in range(self.num_rows):
                     if argmax[row_i, lane_i] != self.griding_num:
-                        u = (loc[row_i, lane_i] * col_sample_w - 1.0) * scale_x
-                        v = self.row_anchors_720[row_i]
+                        u = (float(loc[row_i, lane_i]) * col_sample_w - 1.0) * scale_x
+                        v = float(self.row_anchors_720[row_i])
                         pts.append((u, v))
             lanes_uv.append(
                 np.array(pts, dtype=np.float32) if pts else np.empty((0, 2), dtype=np.float32)
@@ -204,6 +194,8 @@ class LanePerceptionNode(Node):
         x_right = -xyz[:, 1]
         y_down = self.bridge.cam_z - xyz[:, 2]
         valid = z_fwd > 0.5
+        if not np.any(valid):
+            return np.empty((0, 2), dtype=np.int32)
         u = self.bridge.cx + self.bridge.fx * (x_right[valid] / z_fwd[valid])
         v = self.bridge.cy + self.bridge.fy * (y_down[valid] / z_fwd[valid])
         return np.column_stack((u, v)).astype(np.int32)
@@ -213,20 +205,12 @@ class LanePerceptionNode(Node):
         raw = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, channels))
         bgr = np.ascontiguousarray(raw[:, :, :3])
 
-        with torch.no_grad():
-            inp = self._preprocess(bgr)
-            if self.use_fp16:
-                inp = inp.half()
-            logits = self.net(inp).float()
-
+        logits = self.runner.run_single(self._preprocess(bgr))[0]
         lanes_uv = self._decode_lanes(logits)
-        far_left_uv = lanes_uv[0]
-        ego_left_uv = lanes_uv[1]
-        ego_right_uv = lanes_uv[2]
-        far_right_uv = lanes_uv[3]
+        far_left_uv, ego_left_uv, ego_right_uv, far_right_uv = lanes_uv
 
         valid, coeffs = self.bridge.fit_centerline(
-            ego_left_uv, ego_right_uv, lane_changing=self.lc_active
+            ego_left_uv, ego_right_uv, lane_changing=self.lc_active, now_s=time.monotonic()
         )
 
         l_val, l_off, r_val, r_off = self.bridge.detect_adjacent_lanes(
@@ -312,23 +296,21 @@ class LanePerceptionNode(Node):
                         else ((255, 180, 0) if self.lc_active else (0, 255, 100))
                     )
                     cv2.polylines(vis, [center_uv.reshape(-1, 1, 2)], False, path_color, 3)
-                mode_tag = "JUNC" if in_junction else ("ODOM" if not valid else "VIS")
+                mode_tag = "JUNC" if in_junction else ("ODOM" if not valid else "KF")
                 lka_hud = (
-                    f"ResNet34 LKA ({mode_tag}) | "
+                    f"UFLDv2-ORT LKA ({mode_tag}) | "
                     f"e_fa={state_msg.cross_track_error:+.2f}m | {status_banner}"
                 )
             else:
-                lka_hud = f"ResNet34 LKA | NO LANES | {status_banner}"
+                lka_hud = f"UFLDv2-ORT LKA | NO LANES | {status_banner}"
 
             if len(self.radar_pts) > 0:
                 uv_pts = self._project_3d_points(self.radar_pts[:, :3])
                 flags = self.radar_pts[:, 3]
                 for (u, v), flag in zip(uv_pts, flags):
                     if 0 <= u < 1280 and 0 <= v < 720:
-                        if flag > 0.5:
-                            cv2.circle(vis, (int(u), int(v)), 7, (0, 0, 255), -1)
-                        else:
-                            cv2.circle(vis, (int(u), int(v)), 4, (170, 170, 170), -1)
+                        color = (0, 0, 255) if flag > 0.5 else (170, 170, 170)
+                        cv2.circle(vis, (int(u), int(v)), 7 if flag > 0.5 else 4, color, -1)
 
             if len(self.det_objects) > 0:
                 for x1, y1, x2, y2, cls_id, score, est_dist, trk_id, tl_state in self.det_objects:
@@ -346,13 +328,7 @@ class LanePerceptionNode(Node):
                     ty = max(th + 6, p1[1])
                     cv2.rectangle(vis, (p1[0], ty - th - 6), (p1[0] + tw + 6, ty), color, -1)
                     cv2.putText(
-                        vis,
-                        tag,
-                        (p1[0] + 3, ty - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.50,
-                        (15, 15, 15),
-                        2,
+                        vis, tag, (p1[0] + 3, ty - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (15, 15, 15), 2
                     )
 
             aeb = self.latest_aeb

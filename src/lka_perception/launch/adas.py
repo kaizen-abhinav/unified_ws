@@ -35,8 +35,7 @@ def _launch_setup(context, *args, **kwargs):
             name="rtdetr_detector_node",
             output="screen",
             parameters=[
-                {"model_id": "PekingU/rtdetr_r18vd"},
-                {"base_thresh": 0.52},
+                {"base_thresh": 0.45},
             ],
         ),
         Node(
