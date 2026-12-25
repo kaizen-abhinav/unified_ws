@@ -13,7 +13,6 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray, Int32, String
 from lka_msgs.msg import AebCommand, LaneState
 
@@ -53,7 +52,33 @@ def get_cpu_cache_summary():
     return " | ".join(caches) if caches else "N/A"
 
 
+try:
+    import pynvml as _pynvml
+
+    _pynvml.nvmlInit()
+    _NVML_HANDLE = _pynvml.nvmlDeviceGetHandleByIndex(0)
+except Exception:
+    _pynvml = None
+    _NVML_HANDLE = None
+
+
 def query_nvidia_gpu():
+    if _NVML_HANDLE is not None:
+        try:
+            util = _pynvml.nvmlDeviceGetUtilizationRates(_NVML_HANDLE)
+            mem = _pynvml.nvmlDeviceGetMemoryInfo(_NVML_HANDLE)
+            temp = _pynvml.nvmlDeviceGetTemperature(_NVML_HANDLE, _pynvml.NVML_TEMPERATURE_GPU)
+            power_mw = _pynvml.nvmlDeviceGetPowerUsage(_NVML_HANDLE)
+            return {
+                "gpu_util": float(util.gpu),
+                "mem_ctrl_util": float(util.memory),
+                "vram_used_mb": mem.used / (1024.0 * 1024.0),
+                "vram_total_mb": mem.total / (1024.0 * 1024.0),
+                "gpu_temp_c": float(temp),
+                "gpu_power_w": power_mw / 1000.0,
+            }
+        except Exception:
+            pass
     try:
         out = (
             subprocess.check_output(
@@ -124,11 +149,8 @@ class BenchmarkLoggerNode(Node):
         self.tl_state = 0
         self.ros_rss_mb = 0.0
 
-        # Subscriptions
+        # Subscriptions (no raw 3.69 MB camera sub; latency comes from LaneState header stamp)
         self.create_subscription(Clock, "/clock", self._on_clock, qos_profile_sensor_data)
-        self.create_subscription(
-            Image, "/carla/hero/rgb_front/image", self._on_img, qos_profile_sensor_data
-        )
         self.create_subscription(LaneState, "/lka/lane_state", self._on_lane, 10)
         self.create_subscription(Float32MultiArray, "/lka/detected_objects", self._on_det, 10)
         self.create_subscription(String, "/lka/detected_labels", self._on_labels, 10)
@@ -180,18 +202,20 @@ class BenchmarkLoggerNode(Node):
     def _on_clock(self, msg: Clock):
         self.latest_sim_s = msg.clock.sec + msg.clock.nanosec * 1e-9
 
-    def _on_img(self, msg: Image):
+    def _on_lane(self, msg: LaneState):
         now_wall = time.monotonic()
+        self.lane_times.append(now_wall)
         self.img_times.append(now_wall)
         stamp_sec = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        ref_now = self.latest_sim_s if self.latest_sim_s > 0.0 else (self.get_clock().now().nanoseconds * 1e-9)
+        ref_now = (
+            self.latest_sim_s
+            if self.latest_sim_s > 0.0
+            else (self.get_clock().now().nanoseconds * 1e-9)
+        )
         if stamp_sec > 0.0 and ref_now >= stamp_sec:
             diff_ms = (ref_now - stamp_sec) * 1000.0
             if diff_ms <= 30000.0:
                 self.cam_transport_ms.append(diff_ms)
-
-    def _on_lane(self, msg: LaneState):
-        self.lane_times.append(time.monotonic())
         for attr in ("cte", "lateral_error", "cross_track_error", "cte_m"):
             if hasattr(msg, attr):
                 self.cte_m = float(getattr(msg, attr))
@@ -233,15 +257,29 @@ class BenchmarkLoggerNode(Node):
         return (len(dq) - 1) / dt if dt > 1e-4 else 0.0
 
     def _ros_process_rss_mb(self):
-        rss = 0.0
-        for p in psutil.process_iter(["cmdline", "memory_info"]):
+        """Measure PSS (proportional set size) so shared CUDA/TRT pages aren't double-counted."""
+        total_mb = 0.0
+        for p in psutil.process_iter(["pid", "cmdline", "memory_info"]):
             try:
                 cmd = " ".join(p.info["cmdline"] or [])
-                if any(k in cmd for k in ["lka_", "rmw_zenohd", "carla_ros_bridge"]):
-                    rss += p.info["memory_info"].rss / (1024.0 * 1024.0)
+                if not any(k in cmd for k in ["lka_", "rmw_zenohd", "carla_ros_bridge"]):
+                    continue
+                pss_kb = None
+                try:
+                    with open(f"/proc/{p.info['pid']}/smaps_rollup", "r") as f:
+                        for line in f:
+                            if line.startswith("Pss:"):
+                                pss_kb = float(line.split()[1])
+                                break
+                except OSError:
+                    pss_kb = None
+                if pss_kb is not None:
+                    total_mb += pss_kb / 1024.0
+                else:
+                    total_mb += p.info["memory_info"].rss / (1024.0 * 1024.0)
             except Exception:
                 continue
-        return rss
+        return total_mb
 
     def _sample(self):
         now = time.monotonic()
@@ -368,7 +406,7 @@ class BenchmarkLoggerNode(Node):
         axs[1, 1].plot(
             t,
             [r["ros_nodes_rss_mb"] for r in self.rows],
-            label="ROS Nodes RSS (MB)",
+            label="ROS Nodes PSS (MB)",
             color="#22d3ee",
         )
         axs[1, 1].set_ylabel("MB")

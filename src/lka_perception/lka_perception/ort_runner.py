@@ -1,4 +1,4 @@
-"""Shared ONNX Runtime runner: TensorRT FP16 (cached) -> CUDA -> CPU."""
+"""Shared ONNX Runtime runner: TensorRT FP16 (cached) -> CUDA -> CPU + fast preprocessing."""
 
 from __future__ import annotations
 
@@ -6,9 +6,43 @@ import ctypes
 import glob
 import os
 import site
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
+import cv2
 import numpy as np
+
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+IMAGENET_INV_STD_255 = tuple(float(v) for v in (1.0 / (255.0 * IMAGENET_STD)))
+IMAGENET_NEG_MEAN_OVER_STD = tuple(float(v) for v in (-IMAGENET_MEAN / IMAGENET_STD))
+
+
+def preprocess_to_nchw(
+    raw: np.ndarray,
+    out_nchw: np.ndarray,
+    encoding: str = "bgra8",
+    scale: Tuple[float, float, float] = IMAGENET_INV_STD_255,
+    bias: Tuple[float, float, float] = IMAGENET_NEG_MEAN_OVER_STD,
+) -> np.ndarray:
+    """Resize first, then normalize channels directly into a preallocated (1,3,H,W) float32 buffer.
+
+    Avoids full-frame bgra->bgr copies and intermediate float32 allocations (~7x faster than naive).
+    """
+    _, _, dst_h, dst_w = out_nchw.shape
+    small = (
+        raw
+        if (raw.shape[0] == dst_h and raw.shape[1] == dst_w)
+        else cv2.resize(raw, (dst_w, dst_h), interpolation=cv2.INTER_LINEAR)
+    )
+    # Map channel order to RGB without an extra cvtColor allocation
+    c_idx = (0, 1, 2) if encoding in ("rgb8", "rgba8") else (2, 1, 0)
+    np.multiply(small[:, :, c_idx[0]], scale[0], out=out_nchw[0, 0], casting="unsafe")
+    out_nchw[0, 0] += bias[0]
+    np.multiply(small[:, :, c_idx[1]], scale[1], out=out_nchw[0, 1], casting="unsafe")
+    out_nchw[0, 1] += bias[1]
+    np.multiply(small[:, :, c_idx[2]], scale[2], out=out_nchw[0, 2], casting="unsafe")
+    out_nchw[0, 2] += bias[2]
+    return out_nchw
 
 
 def _preload_tensorrt_libs() -> bool:
@@ -26,9 +60,18 @@ def _preload_tensorrt_libs() -> bool:
                 ":" + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""
             )
         for path in sorted(glob.glob(os.path.join(d, "lib*.so*"))):
-            # Skip huge JIT builder libs unless needed; preload core runtime/plugin/parser libs
             base = os.path.basename(path)
-            if any(base.startswith(p) for p in ("libnvinfer.so", "libnvinfer_plugin.so", "libnvonnxparser.so", "libnvinfer_vc_plugin.so", "libnvinfer_dispatch.so", "libnvinfer_lean.so")):
+            if any(
+                base.startswith(p)
+                for p in (
+                    "libnvinfer.so",
+                    "libnvinfer_plugin.so",
+                    "libnvonnxparser.so",
+                    "libnvinfer_vc_plugin.so",
+                    "libnvinfer_dispatch.so",
+                    "libnvinfer_lean.so",
+                )
+            ):
                 try:
                     ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
                 except OSError:
@@ -56,7 +99,7 @@ def create_ort_runner(
 
 
 class OrtRunner:
-    """Thin ONNX Runtime wrapper with cached TensorRT FP16 and clean CUDA/CPU fallback."""
+    """Thin ONNX Runtime wrapper with cached TensorRT FP16, low-spin threads, and CUDA IOBinding."""
 
     def __init__(
         self,
@@ -67,6 +110,7 @@ class OrtRunner:
     ):
         import onnxruntime as ort
 
+        self._ort = ort
         self.onnx_path = os.path.expanduser(onnx_path)
         if not os.path.isfile(self.onnx_path):
             raise FileNotFoundError(f"ONNX model not found: {self.onnx_path}")
@@ -92,7 +136,7 @@ class OrtRunner:
                         "trt_fp16_enable": True,
                         "trt_engine_cache_enable": True,
                         "trt_engine_cache_path": cache_dir,
-                        "trt_max_workspace_size": 512 * 1024 * 1024,
+                        "trt_max_workspace_size": 256 * 1024 * 1024,
                     },
                 )
             )
@@ -107,6 +151,11 @@ class OrtRunner:
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
 
         try:
             self.session = ort.InferenceSession(self.onnx_path, sess_options=opts, providers=providers)
@@ -118,11 +167,36 @@ class OrtRunner:
 
         self.input_names = [i.name for i in self.session.get_inputs()]
         self.input_shapes = [i.shape for i in self.session.get_inputs()]
+        self.output_names = [o.name for o in self.session.get_outputs()]
         used = self.session.get_providers()
         self.provider = used[0] if used else "unknown"
+
+        # Lazy reusable CUDA OrtValue + IOBinding for single-input static-shape runs
+        self._io_binding = None
+        self._io_input_ov = None
+        self._io_input_shape = None
+        self._use_iobind = self.provider in ("TensorrtExecutionProvider", "CUDAExecutionProvider")
 
     def run(self, feed: Dict[str, np.ndarray]) -> List[np.ndarray]:
         return self.session.run(None, feed)
 
     def run_single(self, tensor: np.ndarray) -> List[np.ndarray]:
+        if self._use_iobind:
+            try:
+                if self._io_binding is None or self._io_input_shape != tensor.shape:
+                    self._io_input_ov = self._ort.OrtValue.ortvalue_from_numpy(tensor, "cuda", 0)
+                    io = self.session.io_binding()
+                    io.bind_ortvalue_input(self.input_names[0], self._io_input_ov)
+                    for out_name in self.output_names:
+                        io.bind_output(out_name, "cpu")
+                    self._io_binding = io
+                    self._io_input_shape = tensor.shape
+                else:
+                    self._io_input_ov.update_inplace(tensor)
+                self.session.run_with_iobinding(self._io_binding)
+                return self._io_binding.copy_outputs_to_cpu()
+            except Exception:
+                self._use_iobind = False
+                self._io_binding = None
+                self._io_input_ov = None
         return self.session.run(None, {self.input_names[0]: tensor})

@@ -26,6 +26,7 @@ setup(
         "console_scripts": [
             "lane_perception_node = lka_perception.lane_perception_node:main",
             "rtdetr_detector_node = lka_perception.rtdetr_detector_node:main",
+            "unified_perception_node = lka_perception.unified_perception_node:main",
         ],
     },
 )

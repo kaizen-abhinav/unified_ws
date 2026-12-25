@@ -35,8 +35,8 @@ def trimf(x: float, a: float, b: float, c: float) -> float:
 class RadarAebNode(Node):
     """Curved-corridor camera-radar fused fuzzy AEB with multi-frame ghost filtering."""
 
-    def __init__(self):
-        super().__init__("radar_aeb_node")
+    def __init__(self, parameter_overrides=None):
+        super().__init__("radar_aeb_node", parameter_overrides=parameter_overrides)
         self.declare_parameter("radar_x_offset", 2.2)
         self.declare_parameter("radar_z_offset", 0.8)
         self.declare_parameter("cam_x_offset", 1.6)

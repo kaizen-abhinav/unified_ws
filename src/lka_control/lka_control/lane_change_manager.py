@@ -30,8 +30,8 @@ def _quat_to_yaw(q) -> float:
 class LaneChangeManagerNode(Node):
     """Executes smooth minimum-jerk quintic lane shifts when an obstacle is detected ahead."""
 
-    def __init__(self):
-        super().__init__("lane_change_manager")
+    def __init__(self, parameter_overrides=None):
+        super().__init__("lane_change_manager", parameter_overrides=parameter_overrides)
         self.declare_parameter("trigger_distance_m", 34.0)
         self.declare_parameter("lane_width_m", 3.50)
         self.declare_parameter("maneuver_length_m", 22.0)

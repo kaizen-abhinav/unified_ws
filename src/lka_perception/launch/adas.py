@@ -1,4 +1,8 @@
-"""Urban ADAS stack + overlay window + benchmark logger (auto-detects CARLA/TM ports)."""
+"""Urban ADAS stack + overlay window + benchmark logger (auto-detects CARLA/TM ports).
+
+Runs unified_perception_node (1 process, 1 CUDA/TRT context) + control_suite_node (1 process
+for Stanley, AEB, Lane Change, Arbiter) to minimize VRAM, SHM copies, and Python overhead.
+"""
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
@@ -20,67 +24,24 @@ def _launch_setup(context, *args, **kwargs):
         LogInfo(msg=f"[adas] CARLA {host}:{port}, TM port={tm_port}, scenario={scenario}"),
         Node(
             package="lka_perception",
-            executable="lane_perception_node",
-            name="lane_perception_node",
+            executable="unified_perception_node",
+            name="unified_perception_node",
             output="screen",
             parameters=[
                 {"ema_alpha": 0.45},
                 {"half_lane_width_m": 1.75},
                 {"corridor_half_width_m": 1.00},
-            ],
-        ),
-        Node(
-            package="lka_perception",
-            executable="rtdetr_detector_node",
-            name="rtdetr_detector_node",
-            output="screen",
-            parameters=[
                 {"base_thresh": 0.45},
             ],
         ),
         Node(
             package="lka_control",
-            executable="stanley_controller",
-            name="stanley_controller",
-            output="screen",
-            parameters=[
-                {"k_gain": 1.05},
-                {"k_soft": 2.5},
-                {"k_heading": 0.75},
-                {"k_yaw_damp": 0.22},
-                {"use_feedforward": False},
-            ],
-        ),
-        Node(
-            package="lka_control",
-            executable="radar_aeb_node",
-            name="radar_aeb_node",
-            output="screen",
-            parameters=[
-                {"corridor_half_width_m": 1.00},
-                {"max_range_m": 35.0},
-            ],
-        ),
-        Node(
-            package="lka_control",
-            executable="lane_change_manager",
-            name="lane_change_manager",
+            executable="control_suite_node",
             output="screen",
             parameters=[
                 {"host": host},
                 {"port": port},
-                {"trigger_distance_m": 28.0},
-                {"lane_width_m": 3.50},
-                {"maneuver_length_m": 18.0},
-                {"maneuver_speed_kmh": 22.0},
             ],
-        ),
-        Node(
-            package="lka_control",
-            executable="longitudinal_arbiter",
-            name="longitudinal_arbiter",
-            output="screen",
-            parameters=[{"target_speed_kmh": 28.0}],
         ),
         Node(
             package="lka_bringup",

@@ -21,6 +21,7 @@ class CameraViewerNode(Node):
         self._lock = threading.Lock()
         self._latest_rgb = None
         self._last_rx_time = 0.0
+        self._frame_seq = 0
         self._fps = 0.0
 
         self.sub = self.create_subscription(Image, topic, self._image_cb, 1)
@@ -28,7 +29,7 @@ class CameraViewerNode(Node):
 
     def _image_cb(self, msg: Image):
         now = time.monotonic()
-        channels = 4 if msg.encoding == "bgra8" else 3
+        channels = 4 if msg.encoding in ("bgra8", "rgba8") else 3
         frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, channels))
 
         if msg.encoding in ("bgr8", "bgra8"):
@@ -42,12 +43,15 @@ class CameraViewerNode(Node):
                 if dt > 0.0:
                     self._fps = 0.85 * self._fps + 0.15 * (1.0 / dt)
             self._last_rx_time = now
+            self._frame_seq += 1
             self._latest_rgb = rgb
 
     def get_frame(self):
         with self._lock:
             stale = (time.monotonic() - self._last_rx_time) > 5.0
-            return (None if stale else self._latest_rgb), self._fps
+            if stale:
+                return None, self._fps, -1
+            return self._latest_rgb, self._fps, self._frame_seq
 
 
 def main(args=None):
@@ -64,6 +68,7 @@ def main(args=None):
     font = pygame.font.SysFont("monospace", 20, bold=True)
     clock = pygame.time.Clock()
 
+    last_seq = -2
     running = True
     try:
         while running and rclpy.ok():
@@ -71,25 +76,29 @@ def main(args=None):
                 if event.type == pygame.QUIT:
                     running = False
 
-            frame, fps = node.get_frame()
-            if frame is not None:
-                surf = pygame.surfarray.make_surface(np.swapaxes(frame, 0, 1))
-                if surf.get_size() != (node.win_w, node.win_h):
-                    surf = pygame.transform.smoothscale(surf, (node.win_w, node.win_h))
-                screen.blit(surf, (0, 0))
-                hud = font.render(
-                    f"LIVE | {frame.shape[1]}x{frame.shape[0]} | {fps:.1f} FPS", True, (0, 255, 120)
-                )
-                screen.blit(hud, (14, 12))
-            else:
-                screen.fill((20, 24, 30))
-                msg_surf = font.render(
-                    "Waiting for CARLA bridge camera stream...", True, (220, 220, 220)
-                )
-                rect = msg_surf.get_rect(center=(node.win_w // 2, node.win_h // 2))
-                screen.blit(msg_surf, rect)
+            frame, fps, seq = node.get_frame()
+            if seq != last_seq:
+                last_seq = seq
+                if frame is not None:
+                    surf = pygame.surfarray.make_surface(np.swapaxes(frame, 0, 1))
+                    if surf.get_size() != (node.win_w, node.win_h):
+                        surf = pygame.transform.smoothscale(surf, (node.win_w, node.win_h))
+                    screen.blit(surf, (0, 0))
+                    hud = font.render(
+                        f"LIVE | {frame.shape[1]}x{frame.shape[0]} | {fps:.1f} FPS",
+                        True,
+                        (0, 255, 120),
+                    )
+                    screen.blit(hud, (14, 12))
+                else:
+                    screen.fill((20, 24, 30))
+                    msg_surf = font.render(
+                        "Waiting for CARLA bridge camera stream...", True, (220, 220, 220)
+                    )
+                    rect = msg_surf.get_rect(center=(node.win_w // 2, node.win_h // 2))
+                    screen.blit(msg_surf, rect)
+                pygame.display.flip()
 
-            pygame.display.flip()
             clock.tick(30)
     except KeyboardInterrupt:
         pass

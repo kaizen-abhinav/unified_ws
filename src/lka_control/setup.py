@@ -27,6 +27,7 @@ setup(
             "radar_aeb_node = lka_control.radar_aeb_node:main",
             "lane_change_manager = lka_control.lane_change_manager:main",
             "obstacle_spawner = lka_control.obstacle_spawner:main",
+            "control_suite_node = lka_control.control_suite_node:main",
         ],
     },
 )

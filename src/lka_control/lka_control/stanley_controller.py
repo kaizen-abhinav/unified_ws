@@ -8,8 +8,8 @@ from lka_msgs.msg import LaneState
 
 
 class StanleyControllerNode(Node):
-    def __init__(self):
-        super().__init__("stanley_controller")
+    def __init__(self, parameter_overrides=None):
+        super().__init__("stanley_controller", parameter_overrides=parameter_overrides)
         self.declare_parameter("k_gain", 1.05)
         self.declare_parameter("k_soft", 2.5)
         self.declare_parameter("k_heading", 0.75)
@@ -55,6 +55,11 @@ class StanleyControllerNode(Node):
         self.last_t = now
 
         out = Float32()
+        if self.speed < 0.05:
+            # Freeze steering angle while stationary to prevent wheel hunting from lane-fit jitter
+            out.data = float(self.prev_steer)
+            self.steer_pub.publish(out)
+            return
         if not msg.valid:
             target_steer = 0.0
         else:

@@ -11,8 +11,8 @@ from lka_msgs.msg import AebCommand, LaneState
 class LongitudinalArbiterNode(Node):
     """PID cruise + closed-loop AEB stopping envelope + curvature cap + stream watchdogs."""
 
-    def __init__(self):
-        super().__init__("longitudinal_arbiter")
+    def __init__(self, parameter_overrides=None):
+        super().__init__("longitudinal_arbiter", parameter_overrides=parameter_overrides)
         self.declare_parameter("target_speed_kmh", 28.0)
         self.declare_parameter("kp", 0.35)
         self.declare_parameter("ki", 0.06)
