@@ -1,11 +1,13 @@
+import math
 import time
 from typing import Optional
 
 import cv2
 import numpy as np
 import rclpy
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, Imu
 from std_msgs.msg import Float32MultiArray, String
 
 from lka_msgs.msg import AebCommand, LaneState
@@ -316,6 +318,8 @@ class LanePerceptionNode(Node):
         self.debug_pub = self.create_publisher(Image, "/lka/debug_lane_image", 1)
 
         self.create_subscription(Image, image_topic, self._image_cb, 1)
+        self.create_subscription(Imu, "/carla/hero/imu", self._imu_cb, 10)
+        self.create_subscription(Odometry, "/carla/hero/odometry", self._odom_cb, 10)
         self.create_subscription(AebCommand, "/lka/aeb_cmd", self._aeb_cb, 1)
         self.create_subscription(
             Float32MultiArray, "/lka/radar_debug_points", self._radar_dbg_cb, 1
@@ -326,6 +330,15 @@ class LanePerceptionNode(Node):
         self.create_subscription(Float32MultiArray, "/lka/junction_guidance", self._junc_cb, 10)
         self.create_subscription(String, "/lka/junction_status", self._junc_status_cb, 10)
         self.get_logger().info(f"LanePerceptionNode subscribed to {image_topic}")
+
+    def _imu_cb(self, msg: Imu):
+        q = msg.orientation
+        sinp = 2.0 * (q.w * q.y - q.z * q.x)
+        self.pipe.bridge.set_pitch_rad(math.asin(max(-1.0, min(1.0, sinp))))
+
+    def _odom_cb(self, msg: Odometry):
+        spd = math.hypot(msg.twist.twist.linear.x, msg.twist.twist.linear.y)
+        self.pipe.bridge.set_ego_motion(spd, float(msg.twist.twist.angular.z))
 
     def _junc_cb(self, msg: Float32MultiArray):
         if len(msg.data) >= 8:

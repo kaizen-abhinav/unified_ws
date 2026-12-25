@@ -17,7 +17,7 @@ class StanleyControllerNode(Node):
         self.declare_parameter("wheelbase_m", 2.875)
         self.declare_parameter("max_steer_angle_rad", 1.2217)
         self.declare_parameter("max_steer_rate", 0.90)
-        self.declare_parameter("use_feedforward", False)
+        self.declare_parameter("use_feedforward", True)
 
         self.k_gain = self.get_parameter("k_gain").get_parameter_value().double_value
         self.k_soft = self.get_parameter("k_soft").get_parameter_value().double_value
@@ -42,12 +42,13 @@ class StanleyControllerNode(Node):
         self.steer_pub = self.create_publisher(Float32, "/lka/steer_cmd", 10)
         self.get_logger().info(
             f"Stanley controller active (k={self.k_gain}, k_soft={self.k_soft}, "
-            f"k_yaw={self.k_yaw_damp}, max_rate={self.max_steer_rate}/s)"
+            f"k_yaw={self.k_yaw_damp}, ff={self.use_ff}, max_rate={self.max_steer_rate}/s)"
         )
 
     def _odom_cb(self, msg: Odometry):
         self.speed = math.hypot(msg.twist.twist.linear.x, msg.twist.twist.linear.y)
-        self.yaw_rate = float(msg.twist.twist.angular.z)
+        raw_yr = float(msg.twist.twist.angular.z)
+        self.yaw_rate = 0.75 * self.yaw_rate + 0.25 * raw_yr
 
     def _lane_cb(self, msg: LaneState):
         now = time.monotonic()
@@ -56,10 +57,10 @@ class StanleyControllerNode(Node):
 
         out = Float32()
         if self.speed < 0.05:
-            # Freeze steering angle while stationary to prevent wheel hunting from lane-fit jitter
             out.data = float(self.prev_steer)
             self.steer_pub.publish(out)
             return
+
         if not msg.valid:
             target_steer = 0.0
         else:
@@ -67,17 +68,25 @@ class StanleyControllerNode(Node):
             psi_e = float(msg.heading_error)
             kappa = float(msg.curvature)
 
-            # Positive e_fa / psi_e (left in base_link) -> negative CARLA steer (turn left)
+            # Tiny deadband damps straight-road perception micro-jitter without hurting tracking
+            if abs(e_fa) < 0.02:
+                e_fa = 0.0
+            if abs(psi_e) < 0.005:
+                psi_e = 0.0
+
             cte_term = math.atan2(self.k_gain * e_fa, self.speed + self.k_soft)
-            ff_term = (
-                math.atan(self.wheelbase * kappa) if (self.use_ff or abs(kappa) > 0.025) else 0.0
-            )
+            # Smoothly blend curvature feedforward above |kappa| > 0.004 (no step jerk at 0.025)
+            ff_blend = max(0.0, min(1.0, (abs(kappa) - 0.004) / 0.008)) if self.use_ff else 0.0
+            ff_term = ff_blend * math.atan(self.wheelbase * kappa)
+
             delta_rad = (
                 -(self.k_heading * psi_e + cte_term + ff_term) + self.k_yaw_damp * self.yaw_rate
             )
             target_steer = float(max(-1.0, min(1.0, delta_rad / self.max_steer_rad)))
 
-        max_delta = self.max_steer_rate * dt
+        # Slightly tighter steer-rate limit at higher speed for stability
+        eff_rate = self.max_steer_rate * max(0.65, min(1.0, 1.15 - 0.04 * self.speed))
+        max_delta = eff_rate * dt
         steer_cmd = self.prev_steer + max(
             -max_delta, min(max_delta, target_steer - self.prev_steer)
         )

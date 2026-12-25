@@ -19,6 +19,7 @@ class LongitudinalArbiterNode(Node):
         self.declare_parameter("kd", 0.02)
         self.declare_parameter("max_throttle", 0.55)
         self.declare_parameter("target_stop_gap_m", 6.0)
+        self.declare_parameter("tl_stop_line_offset_m", 4.0)
         self.declare_parameter("comfort_decel_mps2", 2.4)
         self.declare_parameter("max_lat_accel_mps2", 2.2)
 
@@ -29,6 +30,9 @@ class LongitudinalArbiterNode(Node):
         self.kd = self.get_parameter("kd").get_parameter_value().double_value
         self.max_throttle = self.get_parameter("max_throttle").get_parameter_value().double_value
         self.target_stop_gap = self.get_parameter("target_stop_gap_m").get_parameter_value().double_value
+        self.tl_stop_offset = (
+            self.get_parameter("tl_stop_line_offset_m").get_parameter_value().double_value
+        )
         self.comfort_decel = self.get_parameter("comfort_decel_mps2").get_parameter_value().double_value
         self.max_lat_accel = self.get_parameter("max_lat_accel_mps2").get_parameter_value().double_value
         self.min_curve_speed = 12.0 / 3.6
@@ -47,7 +51,9 @@ class LongitudinalArbiterNode(Node):
         self.junc_brake = 0.0
         self.junc_speed_cap = 0.0
         self.vision_tl_state = 0
+        self.vision_tl_dist = 99.0
         self.vision_tl_hold_until = 0.0
+        self.tl_stop_latched = False
 
         # Freshness watchdogs (only enforce lane/aeb timeouts once stream has appeared)
         self.odom_stamp = None
@@ -66,6 +72,7 @@ class LongitudinalArbiterNode(Node):
         self.create_subscription(Float32, "/lka/junction_brake", self._jb_cb, 10)
         self.create_subscription(Float32MultiArray, "/lka/junction_guidance", self._jg_cb, 10)
         self.create_subscription(Int32, "/lka/vision_tl_state", self._vtl_cb, 10)
+        self.create_subscription(Float32, "/lka/vision_tl_dist", self._vtld_cb, 10)
 
         self.ctrl_pub = self.create_publisher(
             CarlaEgoVehicleControl, "/carla/hero/vehicle_control_cmd", 10
@@ -98,8 +105,44 @@ class LongitudinalArbiterNode(Node):
 
     def _vtl_cb(self, msg: Int32):
         self.vision_tl_state = int(msg.data)
+        now = time.monotonic()
         if self.vision_tl_state == 3:
-            self.vision_tl_hold_until = time.monotonic() + 0.6
+            self.vision_tl_hold_until = now + 0.6
+        elif self.vision_tl_state == 2:
+            # Stop on yellow only when safe stopping distance fits before the stop line
+            d_stop = (self.current_speed * 0.4) + (self.current_speed**2) / (2.0 * 3.0) + self.tl_stop_offset
+            if self.vision_tl_dist > d_stop:
+                self.vision_tl_hold_until = now + 0.4
+        elif self.vision_tl_state == 1:
+            self.vision_tl_hold_until = 0.0
+            self.tl_stop_latched = False
+
+    def _vtld_cb(self, msg: Float32):
+        self.vision_tl_dist = float(msg.data)
+        if self.vision_tl_dist > 45.0:
+            self.tl_stop_latched = False
+
+    def _tl_envelope_cmd(self):
+        """Stop-line-aware closed-loop deceleration instead of slamming 0.65 brake at 42m."""
+        v = self.current_speed
+        gap = self.vision_tl_dist
+        if gap >= 90.0:
+            return 0.0, 0.65, (v < 0.05)
+        if self.tl_stop_latched or (v < 0.05 and gap <= self.tl_stop_offset + 8.0):
+            self.tl_stop_latched = True
+            return 0.0, 0.85, True
+        dist_rem = max(0.0, gap - self.tl_stop_offset)
+        if dist_rem <= 0.5:
+            return 0.0, 0.75, False
+        v_approach = min(self.target_speed, math.sqrt(2.0 * self.comfort_decel * dist_rem))
+        if v > max(v_approach, 0.05):
+            a_req = (v * v) / (2.0 * max(dist_rem, 0.1))
+            brk = float(max(0.12, min(1.0, a_req * 0.12)))
+            return 0.0, brk, False
+        if dist_rem > 2.5 and v < 0.70 * v_approach:
+            thr = float(max(0.22 if v < 0.2 else 0.0, min(0.32, 0.25 * (v_approach - v))))
+            return thr, 0.0, False
+        return 0.0, 0.22, False
 
     def _jb_cb(self, msg: Float32):
         self.junc_brake = float(msg.data)
@@ -193,10 +236,15 @@ class LongitudinalArbiterNode(Node):
         elif self.junc_brake > 0.1 or (now < self.vision_tl_hold_until):
             self.integral = 0.0
             self.prev_error = 0.0
-            cmd.throttle = 0.0
-            vis_brk = 0.65 if (now < self.vision_tl_hold_until) else 0.0
-            cmd.brake = max(self.aeb_brake if self.aeb_active else 0.0, self.junc_brake, vis_brk)
-            cmd.hand_brake = self.current_speed < 0.05
+            if now < self.vision_tl_hold_until and self.junc_brake <= 0.1:
+                thr, brk, hb = self._tl_envelope_cmd()
+                cmd.throttle = thr
+                cmd.brake = max(self.aeb_brake if self.aeb_active else 0.0, brk)
+                cmd.hand_brake = hb
+            else:
+                cmd.throttle = 0.0
+                cmd.brake = max(self.aeb_brake if self.aeb_active else 0.0, self.junc_brake)
+                cmd.hand_brake = self.current_speed < 0.05
         elif self.aeb_active or self.standstill_latched:
             self.integral = 0.0
             self.prev_error = 0.0

@@ -26,7 +26,7 @@ def main(args=None):
         Parameter("k_soft", value=2.5),
         Parameter("k_heading", value=0.75),
         Parameter("k_yaw_damp", value=0.22),
-        Parameter("use_feedforward", value=False),
+        Parameter("use_feedforward", value=True),
     ]
     aeb_overrides = [
         Parameter("corridor_half_width_m", value=1.00),

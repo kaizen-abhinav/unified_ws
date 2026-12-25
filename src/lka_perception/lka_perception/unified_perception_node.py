@@ -7,13 +7,15 @@ frame-N-aligned overlays directly at 960x540 when a viewer is subscribed.
 
 from __future__ import annotations
 
+import math
 import time
 
 import numpy as np
 import rclpy
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from sensor_msgs.msg import Image
-from std_msgs.msg import Float32MultiArray, Int32, String
+from sensor_msgs.msg import Image, Imu
+from std_msgs.msg import Float32, Float32MultiArray, Int32, String
 
 from lka_msgs.msg import AebCommand, LaneState
 from lka_perception.lane_perception_node import LanePipeline, draw_debug_overlay
@@ -35,6 +37,7 @@ class UnifiedPerceptionNode(Node):
         self.declare_parameter("low_thresh", 0.20)
         self.declare_parameter("fov_deg", 90.0)
         self.declare_parameter("cam_x_offset", 1.6)
+        self.declare_parameter("enable_tl_roi_pass", True)
 
         image_topic = self.get_parameter("image_topic").get_parameter_value().string_value
         self.corridor_hw = (
@@ -54,6 +57,9 @@ class UnifiedPerceptionNode(Node):
             low_thresh=self.get_parameter("low_thresh").get_parameter_value().double_value,
             fov_deg=self.get_parameter("fov_deg").get_parameter_value().double_value,
             cam_x_offset=self.get_parameter("cam_x_offset").get_parameter_value().double_value,
+            enable_tl_roi_pass=self.get_parameter("enable_tl_roi_pass")
+            .get_parameter_value()
+            .bool_value,
         )
 
         self.latest_aeb = AebCommand()
@@ -78,10 +84,13 @@ class UnifiedPerceptionNode(Node):
         self.adj_pub = self.create_publisher(Float32MultiArray, "/lka/adjacent_lanes", 10)
         self.det_pub = self.create_publisher(Float32MultiArray, "/lka/detected_objects", 10)
         self.tl_pub = self.create_publisher(Int32, "/lka/vision_tl_state", 10)
+        self.tl_dist_pub = self.create_publisher(Float32, "/lka/vision_tl_dist", 10)
         self.labels_pub = self.create_publisher(String, "/lka/detected_labels", 10)
         self.debug_pub = self.create_publisher(Image, "/lka/debug_lane_image", 1)
 
         self.create_subscription(Image, image_topic, self._image_cb, 1)
+        self.create_subscription(Imu, "/carla/hero/imu", self._imu_cb, 10)
+        self.create_subscription(Odometry, "/carla/hero/odometry", self._odom_cb, 10)
         self.create_subscription(AebCommand, "/lka/aeb_cmd", self._aeb_cb, 1)
         self.create_subscription(
             Float32MultiArray, "/lka/radar_debug_points", self._radar_dbg_cb, 1
@@ -91,11 +100,24 @@ class UnifiedPerceptionNode(Node):
         self.create_subscription(Float32MultiArray, "/lka/junction_guidance", self._junc_cb, 10)
         self.create_subscription(String, "/lka/junction_status", self._junc_status_cb, 10)
 
+        tl_backend = "CNN" if self.det_pipe.tl_cnn is not None else "LAB"
         self.get_logger().info(
             f"UnifiedPerceptionNode active on {image_topic} | "
             f"[lane] {self.lane_pipe.runner.provider} | "
-            f"[det] {self.det_pipe.runner.provider} ({self.det_pipe.input_size}x{self.det_pipe.input_size})"
+            f"[det] {self.det_pipe.runner.provider} "
+            f"({self.det_pipe.input_size}x{self.det_pipe.input_size}, "
+            f"ROI={self.det_pipe.enable_tl_roi_pass}, TL={tl_backend})"
         )
+
+    def _imu_cb(self, msg: Imu):
+        q = msg.orientation
+        sinp = 2.0 * (q.w * q.y - q.z * q.x)
+        pitch_rad = math.asin(max(-1.0, min(1.0, sinp)))
+        self.lane_pipe.bridge.set_pitch_rad(pitch_rad)
+
+    def _odom_cb(self, msg: Odometry):
+        spd = math.hypot(msg.twist.twist.linear.x, msg.twist.twist.linear.y)
+        self.lane_pipe.bridge.set_ego_motion(spd, float(msg.twist.twist.angular.z))
 
     def _junc_cb(self, msg: Float32MultiArray):
         if len(msg.data) >= 8:
@@ -205,8 +227,13 @@ class UnifiedPerceptionNode(Node):
             try:
                 dt = max(1e-3, min(0.25, now - self._last_det_t))
                 self._last_det_t = now
-                flat_data, dominant_tl_state, label_tokens = self.det_pipe.infer(
-                    raw, msg.encoding, det_lane_valid, det_lane_coeffs, dt
+                flat_data, dominant_tl_state, best_tl_dist, label_tokens = self.det_pipe.infer(
+                    raw,
+                    msg.encoding,
+                    det_lane_valid,
+                    det_lane_coeffs,
+                    dt,
+                    ground_dist_fn=self.lane_pipe.bridge.pixel_to_ground_distance,
                 )
                 if len(flat_data) >= 9:
                     det_objects = np.asarray(flat_data, dtype=np.float32).reshape((-1, 9))
@@ -218,6 +245,10 @@ class UnifiedPerceptionNode(Node):
                 tl_msg = Int32()
                 tl_msg.data = int(dominant_tl_state)
                 self.tl_pub.publish(tl_msg)
+
+                tld_msg = Float32()
+                tld_msg.data = float(best_tl_dist)
+                self.tl_dist_pub.publish(tld_msg)
 
                 # Leading det_ms matches benchmark_logger regex; lane_ms appended for profiling
                 lbl_msg = String()

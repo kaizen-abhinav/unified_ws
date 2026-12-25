@@ -64,6 +64,7 @@ class LaneChangeManagerNode(Node):
         self.target_width = self.default_lane_w
         self.eff_len_m = self.default_len_m
         self.crossed_divider = False
+        self.handoff_residual = 0.0
         self.prev_c0 = 0.0
         self.switch_seq = 0
         self.cooldown_until = 0.0
@@ -240,6 +241,7 @@ class LaneChangeManagerNode(Node):
         self.road_yaw = self.ego_yaw + (math.atan(self.poly_coeffs[1]) if self.lane_valid else 0.0)
         self.prev_c0 = self.poly_coeffs[0]
         self.crossed_divider = False
+        self.handoff_residual = 0.0
         self.state = "CHANGING"
         side_name = "LEFT" if direction > 0 else "RIGHT"
         self.get_logger().info(
@@ -301,13 +303,19 @@ class LaneChangeManagerNode(Node):
                     self.crossed_divider = True
                     if not jumped_to_new:
                         self.switch_seq += 1
+                    # Decay only the unmatched residual if lane jump != full target_width
+                    actual_shift = (c0 - self.prev_c0) if jumped_to_new else (self.direction * self.target_width)
+                    self.handoff_residual = float(
+                        np.clip((self.direction * self.target_width) - actual_shift, -1.5, 1.5)
+                    )
             if self.lane_valid:
                 self.prev_c0 = c0
 
             if not self.crossed_divider:
                 lat_offset = y_des
             else:
-                lat_offset = y_des - (self.direction * self.target_width)
+                self.handoff_residual *= math.exp(-dt / 0.25)
+                lat_offset = (y_des - (self.direction * self.target_width)) + self.handoff_residual
 
             fallback_cte = float(y_des - self.lat_progress_m)
             fallback_psi = float(head_offset - rel_yaw)

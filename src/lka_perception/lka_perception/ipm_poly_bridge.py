@@ -4,7 +4,7 @@ import numpy as np
 
 
 class IpmPolynomialBridge:
-    """IPM projection + 4-state lane Kalman Filter [c0, c1, c2, c2_dot] with dropout recovery."""
+    """IPM projection + robust 2-pass polyfit + ego-motion 4-state KF [c0, c1, c2, c2_dot]."""
 
     def __init__(
         self,
@@ -15,7 +15,7 @@ class IpmPolynomialBridge:
         cam_z: float = 1.5,
         cam_pitch_deg: float = 0.0,
         min_x_m: float = 4.5,
-        max_x_m: float = 18.0,
+        max_x_m: float = 26.0,
         half_lane_width_m: float = 1.75,
         wheelbase_m: float = 2.875,
         ema_alpha: float = 0.45,
@@ -30,7 +30,9 @@ class IpmPolynomialBridge:
 
         self.cam_x = cam_x
         self.cam_z = cam_z
-        self.pitch = math.radians(cam_pitch_deg)
+        # Positive pitch (REP-103 around +Y left) = nose DOWN
+        self.base_pitch = math.radians(cam_pitch_deg)
+        self.pitch = self.base_pitch
         self.min_x = min_x_m
         self.max_x = max_x_m
         self.half_lane_width = half_lane_width_m
@@ -39,6 +41,10 @@ class IpmPolynomialBridge:
         self.ema_alpha = ema_alpha
         self.max_coast_s = float(max_coast_s)
 
+        # Live ego-motion estimates for KF prediction during turns & dropouts
+        self.ego_speed = 0.0
+        self.ego_yaw_rate = 0.0
+
         # 4-state KF on [c0, c1, c2, c2_dot]
         self._x = None
         self._P = np.eye(4, dtype=np.float64) * 0.5
@@ -46,7 +52,7 @@ class IpmPolynomialBridge:
             [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
             dtype=np.float64,
         )
-        self._q_diag = np.array([0.02, 0.005, 0.0008, 0.001], dtype=np.float64)
+        self._q_diag = np.array([0.02, 0.005, 0.0006, 0.0008], dtype=np.float64)
         self._r_diag = np.array([0.08, 0.03, 0.004], dtype=np.float64)
         self._last_predict_t = None
         self._last_valid_t = None
@@ -55,6 +61,16 @@ class IpmPolynomialBridge:
         self.prev_left_y8 = None
         self.prev_right_y8 = None
         self.missed_frames = 0
+
+    def set_pitch_rad(self, imu_pitch_rad: float, alpha: float = 0.20) -> None:
+        """Low-pass update live camera pitch (nose-down positive) clamped to ±6 deg."""
+        max_p = math.radians(6.0)
+        clamped = float(np.clip(self.base_pitch + imu_pitch_rad, -max_p, max_p))
+        self.pitch = (1.0 - alpha) * self.pitch + alpha * clamped
+
+    def set_ego_motion(self, speed_mps: float, yaw_rate_rps: float) -> None:
+        self.ego_speed = max(0.0, float(speed_mps))
+        self.ego_yaw_rate = float(yaw_rate_rps)
 
     def notify_lane_switched(self, direction: float, lane_width: float = 3.50):
         """Shifts Kalman state when UFLDv2 switches indices to the adjacent lane."""
@@ -71,17 +87,27 @@ class IpmPolynomialBridge:
         if self._x is None:
             return
         dt = float(np.clip(dt, 1e-3, 0.25))
+        c0, c1, c2, c2_dot = self._x
+
+        # Ego-motion propagation: advance ds = v*dt along road & rotate by dpsi = yaw_rate*dt
+        ds = self.ego_speed * dt
+        dpsi = self.ego_yaw_rate * dt
+        c0_pred = c0 + c1 * ds + c2 * (ds * ds)
+        c1_pred = c1 + 2.0 * c2 * ds - dpsi
+        c2_pred = float(np.clip(c2 + c2_dot * dt, -0.025, 0.025))
+        c2_dot_pred = 0.90 * c2_dot
+        self._x = np.array([c0_pred, c1_pred, c2_pred, c2_dot_pred], dtype=np.float64)
+
         F = np.array(
             [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
+                [1.0, ds, ds * ds, 0.0],
+                [0.0, 1.0, 2.0 * ds, 0.0],
                 [0.0, 0.0, 1.0, dt],
                 [0.0, 0.0, 0.0, 0.90],
             ],
             dtype=np.float64,
         )
         Q = np.diag(self._q_diag * dt)
-        self._x = F @ self._x
         self._P = F @ self._P @ F.T + Q
 
     def _kf_update(self, z: np.ndarray, dt: float, single_line: bool, lane_changing: bool):
@@ -116,10 +142,11 @@ class IpmPolynomialBridge:
         x_norm = (u - self.cx) / self.fx
         y_norm = (v - self.cy) / self.fy
 
+        # REP-103 positive pitch = nose DOWN -> optical axis shifts +down (sin_p)
         cos_p = math.cos(self.pitch)
         sin_p = math.sin(self.pitch)
-        dir_y_down = y_norm * cos_p - sin_p
-        dir_z_fwd = y_norm * sin_p + cos_p
+        dir_y_down = y_norm * cos_p + sin_p
+        dir_z_fwd = -y_norm * sin_p + cos_p
 
         valid_mask = dir_y_down > 1e-3
         if not np.any(valid_mask):
@@ -132,29 +159,73 @@ class IpmPolynomialBridge:
         range_mask = (x_base >= self.min_x) & (x_base <= self.max_x) & (np.abs(y_base) <= max_lat_m)
         return np.column_stack((x_base[range_mask], y_base[range_mask]))
 
+    def pixel_to_ground_distance(self, u: float, v: float, max_dist_m: float = 80.0):
+        """Project a bottom-center pixel onto the flat ground plane using live pitch."""
+        y_norm = (float(v) - self.cy) / self.fy
+        cos_p = math.cos(self.pitch)
+        sin_p = math.sin(self.pitch)
+        dir_y_down = y_norm * cos_p + sin_p
+        if dir_y_down <= 0.015:
+            return None
+        dir_z_fwd = -y_norm * sin_p + cos_p
+        if dir_z_fwd <= 0.05:
+            return None
+        scale = self.cam_z / dir_y_down
+        x_norm = (float(u) - self.cx) / self.fx
+        x_fwd = dir_z_fwd * scale
+        y_lat = -x_norm * scale
+        dist = math.hypot(x_fwd, y_lat)
+        if not (1.0 <= dist <= max_dist_m):
+            return None
+        return dist
+
     def base_link_to_pixels(self, xy_points: np.ndarray) -> np.ndarray:
         if xy_points is None or len(xy_points) == 0:
             return np.empty((0, 2), dtype=np.int32)
 
-        z_fwd = xy_points[:, 0] - self.cam_x
+        x_fwd = xy_points[:, 0] - self.cam_x
         x_right = -xy_points[:, 1]
-        y_down = np.full_like(z_fwd, self.cam_z)
+        y_down = np.full_like(x_fwd, self.cam_z)
 
-        valid = z_fwd > 0.5
-        u = self.cx + self.fx * (x_right[valid] / z_fwd[valid])
-        v = self.cy + self.fy * (y_down[valid] / z_fwd[valid])
+        # Inverse pitch rotation from world-aligned camera frame to tilted optical frame
+        cos_p = math.cos(self.pitch)
+        sin_p = math.sin(self.pitch)
+        z_cam = x_fwd * cos_p + y_down * sin_p
+        y_cam = -x_fwd * sin_p + y_down * cos_p
+
+        valid = z_cam > 0.5
+        if not np.any(valid):
+            return np.empty((0, 2), dtype=np.int32)
+        u = self.cx + self.fx * (x_right[valid] / z_cam[valid])
+        v = self.cy + self.fy * (y_cam[valid] / z_cam[valid])
         return np.column_stack((u, v)).astype(np.int32)
 
     def _fit_single_boundary(self, xy: np.ndarray, allow_quad: bool = True) -> np.ndarray:
+        """2-pass outlier-rejected weighted polynomial fit (drops |residual| > 0.25m)."""
         xs = xy[:, 0]
         ys = xy[:, 1]
         weights = 1.0 / np.maximum(16.0, xs**2)
         span = float(np.max(xs) - np.min(xs))
-        if allow_quad and len(xs) >= 10 and span >= 9.0:
-            c2, c1, c0 = np.polyfit(xs, ys, 2, w=weights)
-            c2 = float(np.clip(c2, -0.015, 0.015))
+        deg = 2 if (allow_quad and len(xs) >= 10 and span >= 9.0) else 1
+
+        raw_p = np.polyfit(xs, ys, deg, w=weights)
+        pred = np.polyval(raw_p, xs)
+        resid = np.abs(ys - pred)
+        inliers = resid <= 0.25
+        if np.count_nonzero(inliers) >= (deg + 3):
+            xs_in = xs[inliers]
+            ys_in = ys[inliers]
+            w_in = weights[inliers]
+            span_in = float(np.max(xs_in) - np.min(xs_in))
+            if deg == 2 and (len(xs_in) < 8 or span_in < 8.0):
+                deg = 1
+            raw_p = np.polyfit(xs_in, ys_in, deg, w=w_in)
+
+        if deg == 2:
+            c2, c1, c0 = raw_p
+            c2 = float(np.clip(c2, -0.018, 0.018))
             return np.array([c0, c1, c2], dtype=np.float64)
-        c1, c0 = np.polyfit(xs, ys, 1, w=weights)
+        c1, c0 = raw_p
         return np.array([c0, c1, 0.0], dtype=np.float64)
 
     @staticmethod
@@ -198,7 +269,11 @@ class IpmPolynomialBridge:
         now_s: float | None = None,
     ):
         t_now = time.monotonic() if now_s is None else float(now_s)
-        dt = 0.05 if self._last_predict_t is None else float(np.clip(t_now - self._last_predict_t, 1e-3, 0.25))
+        dt = (
+            0.05
+            if self._last_predict_t is None
+            else float(np.clip(t_now - self._last_predict_t, 1e-3, 0.25))
+        )
         self._last_predict_t = t_now
 
         left_xy = self.pixels_to_base_link(left_uv)
@@ -255,14 +330,12 @@ class IpmPolynomialBridge:
                     self._kf_predict(dt)
                     self.smoothed_coeffs = self._x[:3].copy()
                     return True, self.smoothed_coeffs
-            # Reset KF cleanly after prolonged dropout so re-acquisition snaps immediately
             self._x = None
             self.smoothed_coeffs = None
             self.prev_left_y8 = None
             self.prev_right_y8 = None
             return False, None
 
-        # Reject implausible single-frame lateral jumps before updating the KF
         if not lane_changing and self._x is not None and abs(float(raw_coeffs[0] - self._x[0])) > 1.25:
             self.missed_frames += 1
             if self._last_valid_t is not None and (t_now - self._last_valid_t) <= self.max_coast_s:
@@ -279,9 +352,23 @@ class IpmPolynomialBridge:
     def compute_stanley_errors(
         self, coeffs: np.ndarray, lat_offset: float = 0.0, heading_offset: float = 0.0
     ):
+        """Evaluate CTE via linear tangent from min_x (avoids backward c2 blowup) + lookahead heading."""
         c0, c1, c2 = coeffs
         x_fa = 0.5 * self.wheelbase
-        e_fa = float((c0 + lat_offset) + c1 * x_fa + c2 * (x_fa**2))
-        psi_e = float(math.atan(c1 + 2.0 * c2 * x_fa) + heading_offset)
+        x_anchor = self.min_x
+
+        if x_fa < x_anchor:
+            # Project backward linearly using the slope at min_x instead of noisy quadratic c2*x^2
+            y_anchor = c0 + c1 * x_anchor + c2 * (x_anchor**2)
+            slope_anchor = c1 + 2.0 * c2 * x_anchor
+            e_fa = float((y_anchor + slope_anchor * (x_fa - x_anchor)) + lat_offset)
+        else:
+            e_fa = float((c0 + lat_offset) + c1 * x_fa + c2 * (x_fa**2))
+
+        # Lookahead heading preview (3.0m beyond min_x blend) stabilizes curve entry without lag
+        x_look = float(np.clip(x_fa + 2.8, x_anchor, 8.0))
+        psi_near = math.atan(c1 + 2.0 * c2 * x_anchor)
+        psi_look = math.atan(c1 + 2.0 * c2 * x_look)
+        psi_e = float(0.65 * psi_near + 0.35 * psi_look + heading_offset)
         kappa = float(2.0 * c2)
         return e_fa, psi_e, kappa
